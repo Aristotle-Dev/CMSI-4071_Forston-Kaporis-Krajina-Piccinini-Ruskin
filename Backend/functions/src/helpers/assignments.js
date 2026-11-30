@@ -24,6 +24,7 @@ function getAssignmentsCollection(uid) {
  * @param {string} [data.sourceUrl] Optional URL reference.
  * @param {string} [data.status] Status (e.g. "pending", "completed").
  * @param {number} [data.confidence] AI confidence score if applicable.
+ * @param {string} [data.reviewStatus] "approved" (default) or "pending_review".
  * @param {string} [data.id] Optional explicit document ID.
  * @return {Promise<Object>} The persisted assignment with its generated ID.
  */
@@ -45,6 +46,7 @@ async function createAssignment(uid, data) {
     sourceUrl: data.sourceUrl ? String(data.sourceUrl).trim() : null,
     status: data.status ? String(data.status).trim() : "pending",
     confidence: typeof data.confidence === "number" ? data.confidence : null,
+    reviewStatus: data.reviewStatus ? String(data.reviewStatus) : "approved",
     userId: uid,
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),

@@ -7,6 +7,7 @@
  *   GET  /brightspace/callback    — Brightspace redirects here after user consent
  *   POST /brightspace/disconnect  — Revoke tokens + delete all Brightspace data
  *   GET  /brightspace/status      — Check if user has an active connection
+ *   POST /brightspace/sync        — Save found items as assignments for review
  *
  * Flow overview:
  *
@@ -56,6 +57,7 @@ const {
 } = require("../helpers/brightspaceApi");
 
 const {getAssignmentsCollection} = require("../helpers/assignments");
+const {saveImportedAssignments} = require("../helpers/assignmentReview");
 
 // ---------------------------------------------------------------------------
 // POST /brightspace/connect
@@ -368,6 +370,61 @@ async function allAssignmentsHandler(req, res) {
 }
 
 // ---------------------------------------------------------------------------
+// POST /brightspace/sync
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetches the user's Brightspace assignments, quizzes and discussions and
+ * saves them as Gather assignments. New items (and changes to approved
+ * ones) go into the review queue (`reviewStatus: "pending_review"`); the
+ * user finalizes them via POST /assignments/review/approve or /reject.
+ *
+ * Body or query (all optional): start, end (ISO dates), types
+ * (e.g. "assignment,quiz,discussion"), activeOnly (true/false).
+ *
+ * Courses that fail to load are reported in `errors` and their existing
+ * assignments are left untouched.
+ *
+ * @param {import("express").Request} req Express request.
+ * @param {import("express").Response} res Express response.
+ * @return {Promise<import("express").Response>}
+ */
+async function syncHandler(req, res) {
+  const uid = req.user.uid;
+  try {
+    const params = {...req.query, ...(req.body || {})};
+    const opts = parseAssignmentQuery(params);
+    if (opts.error) return res.status(400).json({error: opts.error});
+
+    const token = await getAccessToken(uid); // one refresh for the whole sync
+    const courses = await fetchMyCourses(uid, token, {
+      activeOnly: params.activeOnly === true || params.activeOnly === "true",
+    });
+    const {assignments, errors} = await fetchAssignmentsForCourses(uid, token, courses, opts);
+    const counts = await saveImportedAssignments(uid, assignments);
+
+    await logBrightspaceEvent({
+      uid, action: "sync_completed",
+      details: {found: assignments.length, courseErrors: errors.length, ...counts},
+    });
+
+    return res.status(200).json({
+      found: assignments.length,
+      ...counts,
+      // Items now awaiting the user's review because of this sync.
+      needsReview: counts.created + counts.changed,
+      errors,
+    });
+  } catch (error) {
+    await logBrightspaceEvent({
+      uid, action: "sync_completed", outcome: "failure",
+      details: {message: String(error.message).slice(0, 200)},
+    });
+    return sendBrightspaceError(res, error, "Failed to sync Brightspace assignments");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -501,4 +558,5 @@ module.exports = {
   coursesHandler,
   courseAssignmentsHandler,
   allAssignmentsHandler,
+  syncHandler,
 };
