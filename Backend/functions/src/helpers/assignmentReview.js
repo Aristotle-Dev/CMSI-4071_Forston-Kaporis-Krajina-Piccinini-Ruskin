@@ -58,6 +58,20 @@ function reviewStatusOf(data) {
 }
 
 /**
+ * Whether an assignment belongs on the user's dashboard: approved items,
+ * plus approved items with a Brightspace change awaiting review (they keep
+ * their approved values until the user accepts the change).
+ *
+ * @param {Object} data Assignment document data.
+ * @return {boolean}
+ */
+function isFinalized(data) {
+  const status = reviewStatusOf(data);
+  return status === REVIEW_STATUS.APPROVED ||
+    (status === REVIEW_STATUS.PENDING && data.reviewReason === "changed");
+}
+
+/**
  * Converts a date-like value to a Firestore Timestamp (or null).
  *
  * @param {string|number|Date|null|undefined} value
@@ -261,15 +275,17 @@ async function saveImportedAssignments(uid, items) {
  * Lists the user's assignments awaiting review, soonest due first.
  *
  * @param {string} uid Firebase user ID.
+ * @param {string} [courseId] Only return items from this course.
  * @return {Promise<Array<Object>>} Serialized assignments.
  */
-async function getPendingReview(uid) {
+async function getPendingReview(uid, courseId) {
   const snapshot = await getAssignmentsCollection(uid)
       .where("reviewStatus", "==", REVIEW_STATUS.PENDING)
       .get();
 
   return snapshot.docs
       .map((doc) => serializeAssignment(doc.id, doc.data()))
+      .filter((a) => !courseId || a.courseId === courseId)
       .sort((a, b) => String(a.dueAt ?? "~").localeCompare(String(b.dueAt ?? "~")));
 }
 
@@ -397,6 +413,7 @@ module.exports = {
   REVIEW_STATUS,
   ReviewError,
   reviewStatusOf,
+  isFinalized,
   serializeAssignment,
   saveImportedAssignments,
   getPendingReview,

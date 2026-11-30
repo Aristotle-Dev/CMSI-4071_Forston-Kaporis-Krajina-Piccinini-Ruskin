@@ -173,7 +173,9 @@ async function refreshAccessToken(refreshToken, uid) {
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Token refresh failed (${response.status}): ${errorBody}`);
+    const error = new Error(`Token refresh failed (${response.status}): ${errorBody}`);
+    error.status = response.status; // lets callers tell "revoked" from an outage
+    throw error;
   }
 
   const data = await response.json();

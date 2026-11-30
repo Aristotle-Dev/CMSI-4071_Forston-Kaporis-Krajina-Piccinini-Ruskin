@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brightspace Tester</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1b1f24; --muted: #5f6b7a; --border: #dde2e8;
+    --accent: #2f5bea; --ok: #1a7f37; --bad: #c62828; --code: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418; --card: #1a1e24; --text: #e6e9ee; --muted: #9aa5b4; --border: #2c323b;
+      --accent: #6d8dff; --ok: #4cc26a; --bad: #ff6b6b; --code: #22272f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-top: 16px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
+  button { padding: 9px 14px; border-radius: 7px; border: 1px solid var(--border); background: var(--card); color: var(--text); font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .spread { justify-content: space-between; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 99px; font-size: 13px; border: 1px solid var(--border); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.bad { color: var(--bad); border-color: var(--bad); }
+  .msg { margin-top: 12px; }
+  .msg.ok { color: var(--ok); } .msg.bad { color: var(--bad); }
+  pre { background: var(--code); padding: 12px; border-radius: 7px; overflow: auto; max-height: 420px; font-size: 13px; margin: 8px 0 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Brightspace Tester</h1>
+  <div class="muted">Backend is pointed at <code id="bsUrl">?</code></div>
+
+  <!-- Sign in -->
+  <section class="card" id="signinCard">
+    <strong>Sign in</strong>
+    <div class="muted">Use an email/password account from this project's Firebase Auth.</div>
+    <form id="signinForm">
+      <div id="apiKeyField">
+        <label for="apiKey">Firebase Web API key <span class="muted">(Firebase console → Project settings → General; remembered in this browser)</span></label>
+        <input id="apiKey" autocomplete="off" spellcheck="false">
+      </div>
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <div class="row" style="margin-top:14px"><button class="primary" type="submit">Sign in</button></div>
+    </form>
+    <div class="msg" id="signinMsg"></div>
+  </section>
+
+  <!-- Actions -->
+  <section class="card" id="actionsCard" hidden>
+    <div class="row spread">
+      <div>Signed in as <strong id="who"></strong></div>
+      <button id="signOut">Sign out</button>
+    </div>
+    <div class="row" style="margin-top:14px">
+      Brightspace: <span class="badge" id="statusBadge">unknown</span>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" data-action="connect">Connect</button>
+      <button data-action="status">Check status</button>
+      <button data-action="courses">Courses</button>
+      <button data-action="assignments">Assignments</button>
+      <button class="danger" data-action="disconnect">Disconnect</button>
+    </div>
+    <label class="row" style="margin:14px 0 0;color:var(--text)">
+      <input type="checkbox" id="noredirect" style="width:auto">
+      Sign in with a Brightspace test account first (opens <code>/d2l/login?noredirect=1</code>, which skips LMU SSO)
+    </label>
+    <div class="row" id="loginStep" style="margin-top:14px" hidden>
+      <span>Signed in to Brightspace in the other tab?</span>
+      <button class="primary" id="continueConnect">Continue to consent</button>
+      <button id="cancelConnect">Cancel</button>
+    </div>
+    <div class="msg" id="actionMsg"></div>
+  </section>
+
+  <!-- Results -->
+  <section class="card" id="resultCard" hidden>
+    <div class="row spread"><strong id="resultTitle"></strong><span class="badge" id="resultStatus"></span></div>
+    <div id="resultTable"></div>
+    <details id="rawWrap"><summary class="muted" style="margin-top:10px;cursor:pointer">Raw response</summary><pre id="raw"></pre></details>
+  </section>
+</main>
+
+<script>
+const CONFIG = /*__TESTER_CONFIG__*/null || {apiKey: "", brightspaceBaseUrl: ""};
+const API = location.pathname.replace(/\/brightspace-tester\/?$/, "") + "/brightspace";
+const $ = (id) => document.getElementById(id);
+
+const store = {
+  get(k) { try { return JSON.parse(sessionStorage.getItem(k) || localStorage.getItem(k)); } catch { return null; } },
+  setSession(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  setLocal(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  clear(k) { try { sessionStorage.removeItem(k); } catch {} },
+};
+
+let session = store.get("bsTesterSession");
+let pollTimer = null;
+
+$("bsUrl").textContent = CONFIG.brightspaceBaseUrl || "(not set)";
+if (CONFIG.apiKey) $("apiKeyField").hidden = true;
+else $("apiKey").value = store.get("bsTesterApiKey") || "";
+
+function setMsg(el, text, kind) {
+  el.textContent = text || "";
+  el.className = "msg" + (kind ? " " + kind : "");
+}
+
+function render() {
+  const signedIn = session && Date.now() < session.expiresAt - 60_000;
+  if (!signedIn) session = null;
+  $("signinCard").hidden = !!signedIn;
+  $("actionsCard").hidden = !signedIn;
+  if (signedIn) $("who").textContent = session.email;
+}
+
+function setBadge(connected) {
+  const b = $("statusBadge");
+  b.textContent = connected === true ? "connected" : connected === false ? "not connected" : "unknown";
+  b.className = "badge" + (connected === true ? " ok" : connected === false ? " bad" : "");
+}
+
+// ---- Sign in --------------------------------------------------------------
+
+$("signinForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const apiKey = CONFIG.apiKey || $("apiKey").value.trim();
+  if (!apiKey) return setMsg($("signinMsg"), "Enter the Firebase Web API key.", "bad");
+  setMsg($("signinMsg"), "Signing in…");
+  try {
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({email: $("email").value, password: $("password").value, returnSecureToken: true}),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const code = data.error?.message || res.status;
+      const hint = {
+        OPERATION_NOT_ALLOWED: " Enable the Email/Password provider in Firebase Auth.",
+        INVALID_LOGIN_CREDENTIALS: " Wrong email/password, or the account isn't in this project's Auth.",
+      }[code] || (String(code).includes("API key") ? " Check the Web API key." : "");
+      return setMsg($("signinMsg"), `Sign-in failed: ${code}.${hint}`, "bad");
+    }
+    if (!CONFIG.apiKey) store.setLocal("bsTesterApiKey", apiKey);
+    session = {idToken: data.idToken, email: data.email, expiresAt: Date.now() + Number(data.expiresIn) * 1000};
+    store.setSession("bsTesterSession", session);
+    $("password").value = "";
+    setMsg($("signinMsg"), "");
+    render();
+    run("status");
+  } catch (err) {
+    setMsg($("signinMsg"), `Sign-in failed: ${err.message}`, "bad");
+  }
+});
+
+$("signOut").addEventListener("click", () => {
+  clearInterval(pollTimer);
+  session = null;
+  store.clear("bsTesterSession");
+  $("resultCard").hidden = true;
+  setBadge(null);
+  render();
+});
+
+// ---- API calls ------------------------------------------------------------
+
+async function api(method, path) {
+  if (!session || Date.now() > session.expiresAt - 60_000) {
+    session = null; render();
+    throw new Error("Session expired. Sign in again.");
+  }
+  const res = await fetch(API + path, {method, headers: {Authorization: `Bearer ${session.idToken}`}});
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = text; }
+  return {status: res.status, ok: res.ok, body};
+}
+
+function showResult(title, r, tableHtml = "") {
+  $("resultCard").hidden = false;
+  $("resultTitle").textContent = title;
+  $("resultStatus").textContent = `HTTP ${r.status}`;
+  $("resultStatus").className = "badge " + (r.ok ? "ok" : "bad");
+  $("resultTable").innerHTML = tableHtml;
+  $("raw").textContent = typeof r.body === "string" ? r.body : JSON.stringify(r.body, null, 2);
+  $("rawWrap").open = !tableHtml;
+}
+
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c]));
+const fmtDate = (v) => v ? new Date(v).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "";
+
+function table(headers, rows) {
+  if (!rows.length) return `<p class="muted">None returned.</p>`;
+  return `<table><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
+    rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
+}
+
+const actions = {
+  async status() {
+    const r = await api("GET", "/status");
+    if (r.ok) setBadge(r.body.connected);
+    showResult("Status", r);
+    return r;
+  },
+
+  async connect(popup) {
+    const r = await api("POST", "/connect");
+    showResult("Connect", r);
+    if (!r.ok) {
+      popup?.close();
+      if (r.status === 409) setMsg($("actionMsg"), "Already connected. Disconnect first to test the flow again.", "bad");
+      return r;
+    }
+    if (popup) popup.location = r.body.authorizeUrl;
+    else window.open(r.body.authorizeUrl, "_blank");
+
+    setMsg($("actionMsg"), "Brightspace opened in a new tab. Sign in and click Allow. Afterwards that tab " +
+      "goes to a localhost page that may not load; that's fine, just come back here. Waiting…");
+    clearInterval(pollTimer);
+    const started = Date.now();
+    pollTimer = setInterval(async () => {
+      try {
+        const s = await api("GET", "/status");
+        if (s.ok && s.body.connected) {
+          clearInterval(pollTimer);
+          setBadge(true);
+          setMsg($("actionMsg"), "Connected! Try Courses and Assignments.", "ok");
+        } else if (Date.now() - started > 5 * 60_000) {
+          clearInterval(pollTimer);
+          setMsg($("actionMsg"), "Still not connected after 5 minutes. If the Brightspace tab ended on " +
+            "/brightspace/error, check `firebase functions:log`.", "bad");
+        }
+      } catch (err) {
+        clearInterval(pollTimer);
+        setMsg($("actionMsg"), err.message, "bad");
+      }
+    }, 2000);
+    return r;
+  },
+
+  async courses() {
+    const r = await api("GET", "/courses");
+    const rows = r.ok ? r.body.courses.map((c) => [c.name, c.code, c.orgUnitId, c.isActive ? "yes" : "no", c.role]) : [];
+    showResult(r.ok ? `Courses (${rows.length})` : "Courses", r,
+      r.ok ? table(["Name", "Code", "Org unit", "Active", "Role"], rows) : "");
+    if (r.body?.reconnect) setBadge(false);
+    return r;
+  },
+
+  async assignments() {
+    const r = await api("GET", "/assignments");
+    let html = "";
+    if (r.ok) {
+      html = table(["Title", "Type", "Due", "Course"],
+          r.body.assignments.map((a) => [a.title, a.type, fmtDate(a.dueAt), a.courseName]));
+      if (r.body.errors?.length) {
+        html += `<p class="msg bad">${r.body.errors.length} course(s) failed to load:</p>` +
+          table(["Org unit", "Status", "Message"], r.body.errors.map((e) => [e.orgUnitId, e.status, e.message]));
+      }
+    }
+    showResult(r.ok ? `Assignments (${r.body.assignments.length} across ${r.body.courses.length} courses)` : "Assignments", r, html);
+    if (r.body?.reconnect) setBadge(false);
+    return r;
+  },
+
+  async disconnect() {
+    if (!confirm("Disconnect Brightspace? This deletes the stored token and Brightspace data for this account.")) return;
+    clearInterval(pollTimer);
+    const r = await api("POST", "/disconnect");
+    showResult("Disconnect", r);
+    if (r.ok) {
+      setBadge(false);
+      setMsg($("actionMsg"), "Disconnected. Gather's stored token and Brightspace data were deleted. " +
+        "(Brightspace has no revoke API; to remove consent there too, use Account Settings → " +
+        "Manage applications registered with OAuth 2.0.)", "ok");
+    }
+    return r;
+  },
+};
+
+async function run(name, arg) {
+  const buttons = document.querySelectorAll("[data-action]");
+  buttons.forEach((b) => (b.disabled = true));
+  if (name !== "connect") setMsg($("actionMsg"), "");
+  try {
+    await actions[name](arg);
+  } catch (err) {
+    arg?.close?.();
+    setMsg($("actionMsg"), err.message, "bad");
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+  }
+}
+
+// ---- Test-account login (noredirect) ---------------------------------------
+// LMU SSO silently signs you in as your real LMU user, who doesn't exist on
+// lmutest. /d2l/login?noredirect=1 shows Brightspace's own username/password
+// form instead. Once signed in there, the consent screen reuses that session.
+
+const bsBase = CONFIG.brightspaceBaseUrl.replace(/\/+$/, "");
+$("noredirect").checked = bsBase.includes("lmutest");
+$("noredirect").disabled = !bsBase;
+let loginTab = null;
+
+function startTestLogin() {
+  loginTab = window.open(`${bsBase}/d2l/login?noredirect=1`, "_blank");
+  $("loginStep").hidden = false;
+  setMsg($("actionMsg"), "A Brightspace login page opened in a new tab. Sign in with your test account, " +
+    "then come back here and click Continue.");
+}
+
+$("continueConnect").addEventListener("click", () => {
+  $("loginStep").hidden = true;
+  // Reuse the login tab if we still can; otherwise open a new one (the
+  // Brightspace session cookie carries over either way).
+  const tab = loginTab && !loginTab.closed ? loginTab : window.open("about:blank", "_blank");
+  tab?.focus();
+  run("connect", tab);
+});
+
+$("cancelConnect").addEventListener("click", () => {
+  $("loginStep").hidden = true;
+  setMsg($("actionMsg"), "");
+});
+
+document.querySelectorAll("[data-action]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const name = btn.dataset.action;
+    if (name === "connect" && $("noredirect").checked) return startTestLogin();
+    // Open the tab synchronously in the click so popup blockers allow it.
+    const popup = name === "connect" ? window.open("about:blank", "_blank") : undefined;
+    run(name, popup);
+  });
+});
+
+render();
+if (session) run("status");
+</script>
+</body>
+</html>

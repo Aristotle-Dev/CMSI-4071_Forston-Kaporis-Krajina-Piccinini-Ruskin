@@ -372,6 +372,138 @@
   white-space: nowrap;
 }
 
+.source-status.connected {
+  background: #e7f7ef;
+  color: #238455;
+}
+
+.source-status.expired,
+.source-status.error {
+  background: #fff0f0;
+  color: #bd4b4b;
+}
+
+.source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 24px;
+}
+
+.brightspace-source {
+  padding-bottom: 20px;
+  border-bottom: 1px solid #f0f1f5;
+}
+
+/* REVIEW GROUPS */
+
+.review-group {
+  margin-top: 28px;
+}
+
+.review-group-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: #f8f9fd;
+  border-radius: 10px;
+}
+
+.review-group-heading h3 {
+  font-size: 15px;
+  margin: 0;
+}
+
+.review-card .changed-label {
+  margin-left: 8px;
+  padding: 3px 8px;
+  border-radius: 20px;
+  background: #fdf1e3;
+  color: #9a5b16;
+  font-size: 11px;
+}
+
+.review-card .change {
+  margin: 4px 0 0;
+}
+
+.review-card .change strong {
+  color: #253047;
+}
+
+/* NOTICES AND SIGN IN */
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.notice {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: #eeecff;
+  color: #5145bd;
+  font-size: 14px;
+}
+
+.notice.success {
+  background: #e7f7ef;
+  color: #238455;
+}
+
+.notice.error {
+  background: #fff0f0;
+  color: #bd4b4b;
+}
+
+.user-email {
+  overflow-wrap: anywhere;
+}
+
+.sidebar-bottom .text-button {
+  padding: 0;
+}
+
+.signin-page {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 24px;
+  background: #f8f9fd;
+  color: #253047;
+}
+
+.signin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 380px;
+}
+
+.signin-card .logo {
+  margin: 0 0 8px;
+}
+
+.signin-card label {
+  color: #677187;
+  font-size: 13px;
+}
+
+.signin-card input {
+  padding: 11px 12px;
+  border: 1px solid #dfe2ec;
+  border-radius: 9px;
+}
+
+.signin-card .notice {
+  margin: 4px 0;
+}
+
 /* SLIDING CALENDAR SIDEBAR */
 
 .calendar-sidebar {
@@ -580,9 +712,21 @@
     margin: 0 0 18px;
   }
 
-  .sidebar-label,
-  .sidebar-bottom {
+  .sidebar-label {
     display: none;
+  }
+
+  .sidebar-bottom {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 0 0;
+  }
+
+  .sidebar-bottom p {
+    margin: 0;
   }
 
   .navigation {

@@ -1,13 +1,14 @@
 /**
  * Express handlers for the Brightspace OAuth integration.
  *
- * Four endpoints:
+ * Main endpoints (full list in ../routes/brightspaceRouter.js):
  *
  *   POST /brightspace/connect     — Start the OAuth flow (returns authorize URL)
  *   GET  /brightspace/callback    — Brightspace redirects here after user consent
  *   POST /brightspace/disconnect  — Revoke tokens + delete all Brightspace data
  *   GET  /brightspace/status      — Check if user has an active connection
  *   POST /brightspace/sync        — Save found items as assignments for review
+ *   POST /brightspace/courses/:orgUnitId/sync — Same, for one course
  *
  * Flow overview:
  *
@@ -52,12 +53,13 @@ const {
   BrightspaceApiError,
   getAccessToken,
   fetchMyCourses,
+  courseWindow,
   fetchCourseAssignments,
   fetchAssignmentsForCourses,
 } = require("../helpers/brightspaceApi");
 
 const {getAssignmentsCollection} = require("../helpers/assignments");
-const {saveImportedAssignments} = require("../helpers/assignmentReview");
+const {saveImportedAssignments, getPendingReview} = require("../helpers/assignmentReview");
 
 // ---------------------------------------------------------------------------
 // POST /brightspace/connect
@@ -75,6 +77,10 @@ const {saveImportedAssignments} = require("../helpers/assignmentReview");
  *   the URL in a system browser or in-app browser.  Returning the URL
  *   gives the frontend control over how to present it.
  *
+ * Body: `{reconnect: true}` restarts the flow for a connected user whose
+ * Brightspace session expired. Unlike disconnecting first, this keeps
+ * their assignments.
+ *
  * @param {import("express").Request} req Express request.
  * @param {import("express").Response} res Express response.
  * @return {Promise<import("express").Response>}
@@ -87,10 +93,10 @@ async function connectHandler(req, res) {
     }
 
     // Check if already connected
-    const alreadyConnected = await isConnected(uid);
-    if (alreadyConnected) {
+    const reconnect = req.body?.reconnect === true;
+    if (!reconnect && await isConnected(uid)) {
       return res.status(409).json({
-        error: "Brightspace is already connected. Disconnect first to reconnect.",
+        error: "Brightspace is already connected. Send reconnect: true to sign in again.",
       });
     }
 
@@ -344,7 +350,7 @@ async function courseAssignmentsHandler(req, res) {
     const assignments = await fetchCourseAssignments(uid, token, req.params.orgUnitId, opts);
     return res.status(200).json({assignments});
   } catch (error) {
-    return sendBrightspaceError(res, error, "Failed to fetch Brightspace assignments");
+    return sendBrightspaceError(res, error, "Failed to fetch Brightspace assignments", {forCourse: true});
   }
 }
 
@@ -425,6 +431,53 @@ async function syncHandler(req, res) {
 }
 
 // ---------------------------------------------------------------------------
+// POST /brightspace/courses/:orgUnitId/sync
+// ---------------------------------------------------------------------------
+
+/**
+ * Same as syncHandler, but for one course. Also returns that course's
+ * items awaiting review (including any left over from earlier syncs), so
+ * the frontend can show them right away.
+ *
+ * Looks a year either side of today unless start/end are given. Body or
+ * query (all optional): start, end (ISO dates), types.
+ *
+ * @param {import("express").Request} req Express request.
+ * @param {import("express").Response} res Express response.
+ * @return {Promise<import("express").Response>}
+ */
+async function courseSyncHandler(req, res) {
+  const uid = req.user.uid;
+  const {orgUnitId} = req.params;
+  if (!/^\d+$/.test(orgUnitId)) {
+    return res.status(400).json({error: "orgUnitId must be numeric"});
+  }
+
+  try {
+    const opts = parseAssignmentQuery({...req.query, ...(req.body || {})});
+    if (opts.error) return res.status(400).json({error: opts.error});
+
+    const token = await getAccessToken(uid);
+    const found = await fetchCourseAssignments(uid, token, orgUnitId, {...courseWindow(), ...opts});
+    const counts = await saveImportedAssignments(uid, found);
+    const assignments = await getPendingReview(uid, orgUnitId);
+
+    await logBrightspaceEvent({
+      uid, action: "course_sync_completed",
+      details: {orgUnitId, found: found.length, ...counts},
+    });
+
+    return res.status(200).json({found: found.length, ...counts, assignments});
+  } catch (error) {
+    await logBrightspaceEvent({
+      uid, action: "course_sync_completed", outcome: "failure",
+      details: {orgUnitId, message: String(error.message).slice(0, 200)},
+    });
+    return sendBrightspaceError(res, error, "Failed to sync this Brightspace course", {forCourse: true});
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -455,10 +508,19 @@ function parseAssignmentQuery(query) {
 /**
  * Maps Brightspace errors to HTTP responses. 401/403 from Brightspace
  * become 401 so the frontend knows to show "Reconnect Brightspace".
+ *
+ * For single-course requests (forCourse), 403/404 only means that course
+ * isn't available to the user, so reconnecting wouldn't help.
  */
-function sendBrightspaceError(res, error, fallbackMessage) {
+function sendBrightspaceError(res, error, fallbackMessage, {forCourse = false} = {}) {
   console.error(`❌ ${fallbackMessage}:`, error);
   if (error instanceof BrightspaceApiError) {
+    if (forCourse && (error.status === 403 || error.status === 404)) {
+      return res.status(error.status).json({error: "You don't have access to this course in Brightspace"});
+    }
+    if (error.status === 503) {
+      return res.status(503).json({error: "Brightspace is temporarily unavailable; try again shortly"});
+    }
     if (error.status === 401 || error.status === 403) {
       return res.status(401).json({error: error.message, reconnect: true});
     }
@@ -559,4 +621,5 @@ module.exports = {
   courseAssignmentsHandler,
   allAssignmentsHandler,
   syncHandler,
+  courseSyncHandler,
 };

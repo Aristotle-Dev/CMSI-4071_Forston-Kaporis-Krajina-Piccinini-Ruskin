@@ -11,6 +11,7 @@
  *   GET  /brightspace/courses/:orgUnitId/assignments  [authenticated]
  *   GET  /brightspace/assignments   [authenticated]  Courses + all due items
  *   POST /brightspace/sync          [authenticated]  Save items for user review
+ *   POST /brightspace/courses/:orgUnitId/sync  [authenticated]  Same, one course
  *
  * Note: The callback endpoint is intentionally NOT behind the
  * `authenticate` middleware — it's called by a browser redirect from
@@ -29,6 +30,7 @@ const {
   courseAssignmentsHandler,
   allAssignmentsHandler,
   syncHandler,
+  courseSyncHandler,
 } = require("../handlers/brightspace");
 
 const {auditContextMiddleware} = require("../helpers/auditLog");
@@ -58,5 +60,6 @@ router.get("/assignments", authenticate, allAssignmentsHandler);
 
 // Save found items as assignments awaiting the user's review
 router.post("/sync", authenticate, syncHandler);
+router.post("/courses/:orgUnitId/sync", authenticate, courseSyncHandler);
 
 module.exports = router;

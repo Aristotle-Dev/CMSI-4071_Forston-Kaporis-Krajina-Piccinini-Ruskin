@@ -9,12 +9,15 @@
  * Data layout in Firestore:
  *
  *   users/{uid}
- *     ├── brightspaceAuth            (document — long-lived token data)
+ *     ├── brightspaceAuth/tokens     (document — token data)
  *     │     ├── encryptedRefreshToken   "iv:tag:ciphertext"
+ *     │     ├── encryptedAccessToken    "iv:tag:ciphertext" (short-lived cache)
+ *     │     ├── accessTokenExpiresAt    epoch ms
+ *     │     ├── refreshLock             {id, expiresAt} while a refresh runs
  *     │     ├── connectedAt             Timestamp
  *     │     └── updatedAt               Timestamp
  *     │
- *     └── brightspacePending          (document — temporary PKCE state)
+ *     └── brightspaceAuth/pending    (document — temporary PKCE state)
  *           ├── codeVerifier            plaintext verifier (server-side only)
  *           ├── state                   random anti-CSRF token
  *           └── createdAt               Timestamp (for TTL cleanup)
@@ -26,8 +29,19 @@
  *   callback arrives.  It's deleted immediately after use.
  */
 
+const crypto = require("crypto");
 const {db, FieldValue} = require("../config.js");
 const {encrypt, decrypt} = require("./crypto");
+
+// Stop using a cached access token this long before it expires.
+const EXPIRY_MARGIN_MS = 2 * 60 * 1000;
+
+// A refresh lock older than this is treated as abandoned (e.g. a crash).
+const REFRESH_LOCK_MS = 30 * 1000;
+
+function tokensRef(uid) {
+  return db.collection("users").doc(uid).collection("brightspaceAuth").doc("tokens");
+}
 
 // ---------------------------------------------------------------------------
 // Pending OAuth state (short-lived, used during the auth flow)
@@ -81,9 +95,8 @@ async function consumePendingAuth(uid) {
 /**
  * Stores an encrypted refresh token after a successful token exchange.
  *
- * The access token is NOT stored — it's short-lived and used immediately
- * for the current request, then discarded.  On the next request, we
- * decrypt the refresh token and use it to get a fresh access token.
+ * This replaces the whole document, so reconnecting also clears any
+ * cached access token and refresh lock from the previous connection.
  *
  * @param {string} uid Firebase user ID.
  * @param {string} refreshToken Plaintext refresh token from Brightspace.
@@ -99,21 +112,111 @@ async function saveTokens(uid, refreshToken) {
 }
 
 /**
- * Updates the stored refresh token (called after token rotation).
+ * Returns the cached access token, or claims the right to refresh it.
  *
- * When we use a refresh token to get a new access token, the OAuth
- * server may issue a new refresh token at the same time.  We MUST
- * store the new one and discard the old one — this is "rotation on use."
+ * Refresh tokens are single-use, so two requests must never refresh at the
+ * same time. The check and the lock happen in one transaction, which also
+ * holds across separate Cloud Functions instances.
  *
  * @param {string} uid Firebase user ID.
- * @param {string} newRefreshToken The rotated refresh token.
+ * @return {Promise<Object>} One of:
+ *   {state: "disconnected"}
+ *   {state: "cached", accessToken}
+ *   {state: "busy"}     another request is refreshing; try again shortly
+ *   {state: "claimed", claim, refreshToken}  caller must refresh, then call
+ *     saveRefreshedTokens or releaseRefreshClaim
+ */
+async function getAccessTokenOrClaim(uid) {
+  const ref = tokensRef(uid);
+  const lockId = crypto.randomUUID();
+
+  const result = await db.runTransaction(async (tx) => {
+    const data = (await tx.get(ref)).data();
+    if (!data?.encryptedRefreshToken) return {state: "disconnected"};
+
+    const now = Date.now();
+    if (data.encryptedAccessToken && data.accessTokenExpiresAt - EXPIRY_MARGIN_MS > now) {
+      return {state: "cached", encrypted: data.encryptedAccessToken};
+    }
+    if (data.refreshLock && data.refreshLock.expiresAt > now) return {state: "busy"};
+
+    tx.update(ref, {refreshLock: {id: lockId, expiresAt: now + REFRESH_LOCK_MS}});
+    return {state: "claimed", encrypted: data.encryptedRefreshToken};
+  });
+
+  if (result.state === "cached") {
+    return {state: "cached", accessToken: decrypt(result.encrypted)};
+  }
+  if (result.state === "claimed") {
+    return {
+      state: "claimed",
+      claim: {lockId, encryptedRefreshToken: result.encrypted},
+      refreshToken: decrypt(result.encrypted),
+    };
+  }
+  return result;
+}
+
+/**
+ * Saves the result of a claimed refresh: the rotated refresh token (if the
+ * server sent one) and the new access token.
+ *
+ * Nothing is saved if the stored refresh token is no longer the one we
+ * used, i.e. the user disconnected or reconnected in the meantime.
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {Object} claim From getAccessTokenOrClaim.
+ * @param {{accessToken: string, refreshToken: string|null, expiresIn: number}} tokens
+ * @return {Promise<boolean>} Whether the tokens were saved.
+ */
+async function saveRefreshedTokens(uid, claim, tokens) {
+  const ref = tokensRef(uid);
+  const update = {
+    encryptedAccessToken: encrypt(tokens.accessToken),
+    accessTokenExpiresAt: Date.now() + (Number(tokens.expiresIn) || 0) * 1000,
+    refreshLock: null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (tokens.refreshToken) update.encryptedRefreshToken = encrypt(tokens.refreshToken);
+
+  return db.runTransaction(async (tx) => {
+    const data = (await tx.get(ref)).data();
+    if (data?.encryptedRefreshToken !== claim.encryptedRefreshToken) return false;
+    tx.update(ref, update);
+    return true;
+  });
+}
+
+/**
+ * Releases a refresh claim after a failed refresh, if we still hold it.
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {Object} claim From getAccessTokenOrClaim.
  * @return {Promise<void>}
  */
-async function rotateRefreshToken(uid, newRefreshToken) {
-  const ref = db.collection("users").doc(uid).collection("brightspaceAuth").doc("tokens");
-  await ref.update({
-    encryptedRefreshToken: encrypt(newRefreshToken),
-    updatedAt: FieldValue.serverTimestamp(),
+async function releaseRefreshClaim(uid, claim) {
+  const ref = tokensRef(uid);
+  await db.runTransaction(async (tx) => {
+    const data = (await tx.get(ref)).data();
+    if (data?.refreshLock?.id === claim.lockId) tx.update(ref, {refreshLock: null});
+  });
+}
+
+/**
+ * Drops a cached access token that Brightspace rejected, so the next
+ * request refreshes. Does nothing if a different token is cached by now.
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {string} accessToken The rejected access token.
+ * @return {Promise<void>}
+ */
+async function discardAccessToken(uid, accessToken) {
+  const ref = tokensRef(uid);
+  await db.runTransaction(async (tx) => {
+    const data = (await tx.get(ref)).data();
+    if (data?.encryptedAccessToken && decrypt(data.encryptedAccessToken) === accessToken) {
+      tx.update(ref, {encryptedAccessToken: null, accessTokenExpiresAt: null});
+    }
   });
 }
 
@@ -185,7 +288,10 @@ module.exports = {
   savePendingAuth,
   consumePendingAuth,
   saveTokens,
-  rotateRefreshToken,
+  getAccessTokenOrClaim,
+  saveRefreshedTokens,
+  releaseRefreshClaim,
+  discardAccessToken,
   getRefreshToken,
   isConnected,
   clearBrightspaceData,

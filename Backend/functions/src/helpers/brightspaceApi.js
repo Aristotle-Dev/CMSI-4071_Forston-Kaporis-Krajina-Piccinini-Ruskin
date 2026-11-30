@@ -27,7 +27,12 @@
  */
 
 const {getConfig, refreshAccessToken} = require("./brightspaceClient");
-const {getRefreshToken, rotateRefreshToken} = require("./brightspaceTokens");
+const {
+  getAccessTokenOrClaim,
+  saveRefreshedTokens,
+  releaseRefreshClaim,
+  discardAccessToken,
+} = require("./brightspaceTokens");
 const {brightspaceFetch} = require("./auditLog");
 
 // API versions. lmutest and lmu.brightspace.com both report lp 1.64 / le 1.100
@@ -55,6 +60,10 @@ const ENTITY_TYPE_MAP = {
 // Safety cap so a bad `Next`/bookmark can't loop forever.
 const MAX_PAGES = 50;
 
+// How long to wait for another request's token refresh, and how often to check.
+const REFRESH_WAIT_MS = 15 * 1000;
+const REFRESH_POLL_MS = 400;
+
 /**
  * Error thrown for non-2xx Brightspace responses. `status` lets callers
  * react (e.g. 401/403 → ask the user to reconnect).
@@ -73,35 +82,62 @@ class BrightspaceApiError extends Error {
 // ---------------------------------------------------------------------------
 
 /**
- * Gets a fresh access token for a user, using their stored refresh token.
+ * Gets an access token for a user: the cached one if it's still valid,
+ * otherwise a new one from their refresh token.
  *
  * Brightspace refresh tokens are single-use: every refresh returns a new
- * refresh token, which we must save, and the old one stops working.
- * So call this ONCE per sync and pass the access token (valid for about
- * an hour) to every fetch. Don't call it in parallel for the same user.
+ * refresh token, which we must save, and the old one stops working. A
+ * per-user lock makes sure only one request refreshes at a time; the
+ * others wait and use its result, so this is safe to call in parallel.
  *
  * @param {string} uid Firebase user ID.
  * @return {Promise<string>} Access token.
  * @throws {BrightspaceApiError} 401 if the user hasn't connected Brightspace
- *   or the refresh token was revoked.
+ *   or the refresh token was revoked; 503 if it can't be refreshed right now.
  */
 async function getAccessToken(uid) {
-  const refreshToken = await getRefreshToken(uid);
-  if (!refreshToken) {
-    throw new BrightspaceApiError("Brightspace is not connected", 401, "oauth2/token");
-  }
+  const deadline = Date.now() + REFRESH_WAIT_MS;
 
+  for (;;) {
+    const result = await getAccessTokenOrClaim(uid);
+    if (result.state === "cached") return result.accessToken;
+    if (result.state === "claimed") return refreshWithClaim(uid, result);
+    if (result.state === "disconnected") {
+      throw new BrightspaceApiError("Brightspace is not connected", 401, "oauth2/token");
+    }
+    if (Date.now() >= deadline) {
+      throw new BrightspaceApiError("Timed out waiting for a token refresh", 503, "oauth2/token");
+    }
+    await new Promise((r) => setTimeout(r, REFRESH_POLL_MS));
+  }
+}
+
+/**
+ * Refreshes the access token for a request that holds the refresh lock.
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {{claim: Object, refreshToken: string}} claimed From getAccessTokenOrClaim.
+ * @return {Promise<string>} Access token.
+ */
+async function refreshWithClaim(uid, {claim, refreshToken}) {
   // The token call is audit-logged inside refreshAccessToken.
   let tokens;
   try {
     tokens = await refreshAccessToken(refreshToken, uid);
   } catch (err) {
+    await releaseRefreshClaim(uid, claim);
+    // Only 400 (invalid_grant) and 401 mean the user has to reconnect.
+    // Network errors and Brightspace outages are temporary.
+    if (err.status === 400 || err.status === 401) {
+      throw new BrightspaceApiError(
+          "Brightspace session expired or was revoked; please reconnect", 401, "oauth2/token");
+    }
     throw new BrightspaceApiError(
-        "Brightspace session expired or was revoked; please reconnect", 401, "oauth2/token");
+        `Could not refresh the Brightspace session: ${err.message}`, 503, "oauth2/token");
   }
 
-  if (tokens.refreshToken) {
-    await rotateRefreshToken(uid, tokens.refreshToken);
+  if (!await saveRefreshedTokens(uid, claim, tokens)) {
+    throw new BrightspaceApiError("The Brightspace connection changed; try again", 503, "oauth2/token");
   }
   return tokens.accessToken;
 }
@@ -149,6 +185,8 @@ async function brightspaceGet(uid, accessToken, pathOrUrl, query = {}, action = 
 
     if (!response.ok) {
       const body = await response.text();
+      // Revoked early: don't keep reusing this token from the cache.
+      if (response.status === 401) await discardAccessToken(uid, accessToken);
       throw new BrightspaceApiError(
           `Brightspace GET ${url.pathname} failed (${response.status}): ${body.slice(0, 200)}`,
           response.status, url.pathname);
@@ -229,6 +267,21 @@ function defaultWindow() {
   return {
     startDateTime: new Date(now - 30 * day).toISOString(),
     endDateTime: new Date(now + 180 * day).toISOString(),
+  };
+}
+
+/**
+ * Date window for importing a whole course: a year either side of today,
+ * which covers the full term even when a course has no start/end dates.
+ *
+ * @return {{startDateTime: string, endDateTime: string}}
+ */
+function courseWindow() {
+  const year = 365 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  return {
+    startDateTime: new Date(now - year).toISOString(),
+    endDateTime: new Date(now + year).toISOString(),
   };
 }
 
@@ -362,6 +415,7 @@ module.exports = {
   getAccessToken,
   brightspaceGet,
   fetchMyCourses,
+  courseWindow,
   fetchCourseAssignments,
   fetchAssignmentsForCourses,
   normalizeEvent,

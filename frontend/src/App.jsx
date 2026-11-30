@@ -1,58 +1,58 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { onAuthStateChanged, signOut } from "firebase/auth";
+import { api } from "./api";
+import { toDateKey, toTask } from "./assignments";
+import BrightspaceSource from "./BrightspaceSource";
+import { auth } from "./firebase";
+import ReviewImports from "./ReviewImports";
+import SignIn from "./SignIn";
 import "./App.css";
 
-const initialTasks = [
-  {
-    id: 1,
-    title: "Linear Algebra Homework",
-    course: "MATH 248",
-    dueDate: "2026-10-21",
-    source: "Brightspace",
-    completed: false,
-  },
-  {
-    id: 2,
-    title: "Senior Project Design",
-    course: "CMSI 4071",
-    dueDate: "2026-10-23",
-    source: "Professor Website",
-    completed: false,
-  },
-  {
-    id: 3,
-    title: "Cybersecurity Research Paper",
-    course: "CMSI",
-    dueDate: "2026-10-26",
-    source: "Brightspace",
-    completed: false,
-  },
-];
+// Placeholders for sources that aren't built yet.
+const otherSources = ["Professor Websites", "University Websites"];
 
-const initialImports = [
-  {
-    id: 101,
-    title: "Register for Career Fair",
-    course: "Career Center",
-    dueDate: "2026-10-28",
-    source: "University Website",
-  },
-  {
-    id: 102,
-    title: "Submit Course Reflection",
-    course: "CMSI 4071",
-    dueDate: "2026-10-30",
-    source: "Professor Website",
-  },
-];
+// The backend accepts at most this many IDs per approve/reject request.
+const MAX_REVIEW_BATCH = 100;
 
-const initialSources = [
-  { name: "Brightspace", status: "Demo source" },
-  { name: "Professor Websites", status: "Demo source" },
-  { name: "University Websites", status: "Demo source" },
-];
+/**
+ * Reads the result when Brightspace sends the user back to
+ * /brightspace/success or /brightspace/error. Null on a normal page load.
+ */
+function readConnectResult() {
+  const { pathname, search } = window.location;
+  if (pathname === "/brightspace/success") {
+    return {
+      type: "success",
+      text: "Brightspace connected! Pick a course to find its assignments.",
+    };
+  }
+  if (pathname === "/brightspace/error") {
+    const denied =
+      new URLSearchParams(search).get("reason") === "access_denied";
+    return {
+      type: "error",
+      text: denied
+        ? "Brightspace wasn't connected because access wasn't approved."
+        : "Couldn't connect Brightspace. Please try again.",
+    };
+  }
+  return null;
+}
+
+async function loadAssignments() {
+  const [approved, review] = await Promise.all([
+    api("POST", "/assignments/read"),
+    api("POST", "/assignments/review"),
+  ]);
+  return {
+    tasks: approved.assignments.map(toTask),
+    pending: review.assignments,
+  };
+}
 
 function formatDate(date) {
+  if (!date) return "No due date";
   return new Date(`${date}T12:00:00`).toLocaleDateString(
     "en-US",
     { month: "short", day: "numeric" }
@@ -60,21 +60,63 @@ function formatDate(date) {
 }
 
 function App() {
-  const [tasks, setTasks] = useState(initialTasks);
-  const [imports, setImports] = useState(initialImports);
-  const [activePage, setActivePage] = useState("Dashboard");
+  // undefined until Firebase has checked for a saved session
+  const [user, setUser] = useState(undefined);
+
+  useEffect(() => onAuthStateChanged(auth, setUser), []);
+
+  if (user === undefined) {
+    return <main className="signin-page">Loading…</main>;
+  }
+  if (!user) return <SignIn />;
+  // The key clears all workspace state when a different user signs in.
+  return <Workspace key={user.uid} user={user} />;
+}
+
+function Workspace({ user }) {
+  const [tasks, setTasks] = useState([]);
+  const [imports, setImports] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [reviewing, setReviewing] = useState(false);
+  const [reviewCourse, setReviewCourse] = useState(null);
+  // {type: "success" | "error", text} shown at the top of the page
+  const [notice, setNotice] = useState(readConnectResult);
+  const [activePage, setActivePage] = useState(
+    notice ? "Sources" : "Dashboard"
+  );
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [selectedDate, setSelectedDate] = useState(null);
   const [calendarMonth, setCalendarMonth] = useState(
     new Date(new Date().getFullYear(), new Date().getMonth(), 1)
   );
 
-  const today = new Date();
-  const todayKey = [
-    today.getFullYear(),
-    String(today.getMonth() + 1).padStart(2, "0"),
-    String(today.getDate()).padStart(2, "0"),
-  ].join("-");
+  useEffect(() => {
+    // Clear /brightspace/... so a refresh doesn't show the message again.
+    if (window.location.pathname.startsWith("/brightspace/")) {
+      window.history.replaceState(null, "", "/");
+    }
+  }, []);
+
+  useEffect(() => {
+    let ignore = false;
+    loadAssignments()
+      .then((result) => {
+        if (ignore) return;
+        setTasks(result.tasks);
+        setImports(result.pending);
+      })
+      .catch((err) => {
+        if (!ignore) showError(err.message);
+      })
+      .finally(() => {
+        if (!ignore) setLoading(false);
+      });
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  const todayKey = toDateKey(new Date());
 
   const completedCount = tasks.filter((task) => task.completed).length;
   const sortedTasks = [...tasks].sort((a, b) =>
@@ -87,17 +129,42 @@ function App() {
     return true;
   });
 
-  function toggleTask(id) {
-    setTasks((current) =>
-      current.map((task) =>
-        task.id === id
-          ? { ...task, completed: !task.completed }
-          : task
-      )
-    );
+  function showError(text) {
+    setNotice({ type: "error", text });
   }
 
-  function addTask() {
+  async function refresh() {
+    try {
+      const result = await loadAssignments();
+      setTasks(result.tasks);
+      setImports(result.pending);
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  async function toggleTask(id) {
+    const completed = !tasks.find((task) => task.id === id).completed;
+    const setCompleted = (value) =>
+      setTasks((current) =>
+        current.map((task) =>
+          task.id === id ? { ...task, completed: value } : task
+        )
+      );
+
+    setCompleted(completed); // update right away; undo if saving fails
+    try {
+      await api("POST", "/assignments/patch", {
+        id,
+        status: completed ? "completed" : "pending",
+      });
+    } catch (err) {
+      setCompleted(!completed);
+      showError(err.message);
+    }
+  }
+
+  async function addTask() {
     const title = window.prompt("Assignment title:");
     if (!title?.trim()) return;
 
@@ -111,46 +178,76 @@ function App() {
     if (
       !/^\d{4}-\d{2}-\d{2}$/.test(dueDate) ||
       Number.isNaN(parsed.getTime()) ||
-      [
-        parsed.getFullYear(),
-        String(parsed.getMonth() + 1).padStart(2, "0"),
-        String(parsed.getDate()).padStart(2, "0"),
-      ].join("-") !== dueDate
+      toDateKey(parsed) !== dueDate
     ) {
       window.alert("Please enter a valid date (YYYY-MM-DD).");
       return;
     }
 
-    setTasks((current) => [
-      ...current,
-      {
-        id: crypto.randomUUID(),
+    try {
+      await api("POST", "/assignments/create", {
         title: title.trim(),
-        course: course?.trim() || "Personal",
-        dueDate,
-        source: "Manually Added",
-        completed: false,
-      },
-    ]);
+        courseId: course.trim() || "Personal",
+        dueAt: new Date(`${dueDate}T23:59:00`).toISOString(),
+        source: "manual",
+      });
+    } catch (err) {
+      showError(err.message);
+      return;
+    }
+    await refresh();
   }
 
-  function approveImport(importedTask) {
-    setTasks((current) => [
-      ...current,
-      {
-        ...importedTask,
-        completed: false,
-      },
+  async function reviewItems(action, items) {
+    setReviewing(true);
+    setNotice(null);
+
+    let problem = "";
+    try {
+      const ids = items.map((item) => item.id);
+      let failedCount = 0;
+      for (let i = 0; i < ids.length; i += MAX_REVIEW_BATCH) {
+        const result = await api("POST", `/assignments/review/${action}`, {
+          ids: ids.slice(i, i + MAX_REVIEW_BATCH),
+        });
+        failedCount += result.failed.length;
+      }
+      if (failedCount > 0) {
+        problem = `${failedCount} of ${ids.length} items couldn't be updated. Please try again.`;
+      }
+    } catch (err) {
+      problem = err.message;
+    }
+
+    // Reload even after an error, since some items may have been saved.
+    await refresh();
+    if (problem) showError(problem);
+    setReviewing(false);
+  }
+
+  function handleCourseSynced(course, result) {
+    const id = String(course.orgUnitId);
+    setImports((current) => [
+      ...current.filter((item) => item.courseId !== id),
+      ...result.assignments,
     ]);
-    setImports((current) =>
-      current.filter((item) => item.id !== importedTask.id)
+    setReviewCourse({ id, name: course.name, found: result.found });
+    setNotice(null);
+    // Don't pull the user away if they've moved to another page.
+    setActivePage((current) =>
+      current === "Sources" ? "Review Imports" : current
     );
   }
 
-  function rejectImport(id) {
-    setImports((current) =>
-      current.filter((item) => item.id !== id)
-    );
+  function handleDisconnected() {
+    setReviewCourse(null);
+    setNotice(null);
+    refresh();
+  }
+
+  function openReviewQueue() {
+    setReviewCourse(null);
+    setActivePage("Review Imports");
   }
 
   function changeMonth(amount) {
@@ -204,7 +301,9 @@ function App() {
               }
               onClick={() => {
                 setActivePage(item);
+                setReviewCourse(null);
                 setSelectedDate(null);
+                setNotice(null);
               }}
             >
               <span>{item}</span>
@@ -216,8 +315,10 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
-          <strong>Student Workspace</strong>
-          <p>Gather Project</p>
+          <p className="user-email">{user.email}</p>
+          <button className="text-button" onClick={() => signOut(auth)}>
+            Sign out
+          </button>
         </div>
       </aside>
 
@@ -236,6 +337,15 @@ function App() {
             + Add Task
           </button>
         </header>
+
+        {notice && (
+          <p
+            className={`notice ${notice.type}`}
+            role={notice.type === "error" ? "alert" : "status"}
+          >
+            {notice.text}
+          </p>
+        )}
 
         {(activePage === "Dashboard" ||
           activePage === "My Tasks") && (
@@ -268,7 +378,7 @@ function App() {
                     to your dashboard.
                   </p>
                 </div>
-                <button onClick={() => setActivePage("Review Imports")}>
+                <button onClick={openReviewQueue}>
                   Review now
                 </button>
               </div>
@@ -294,7 +404,7 @@ function App() {
 
               {visibleTasks.length === 0 ? (
                 <p className="empty-state">
-                  No assignments to display.
+                  {loading ? "Loading…" : "No assignments to display."}
                 </p>
               ) : (
                 visibleTasks.map((task) => (
@@ -326,72 +436,36 @@ function App() {
         )}
 
         {activePage === "Review Imports" && (
-          <section className="content-card">
-            <div className="section-heading">
-              <h2>Pending Assignments</h2>
-              <span className="pending-label">
-                {imports.length} pending
-              </span>
-            </div>
-
-            <p className="section-description">
-              These are sample tasks representing information
-              that Gather could collect from external websites.
-              Approve or reject each task before adding it
-              to your dashboard.
-            </p>
-
-            {imports.length === 0 ? (
-              <p className="empty-state">
-                All caught up! No assignments awaiting review.
-              </p>
-            ) : (
-              imports.map((task) => (
-                <div className="review-card" key={task.id}>
-                  <div>
-                    <h3>{task.title}</h3>
-                    <p>{task.course} · {task.source}</p>
-                    <span>Due {formatDate(task.dueDate)}</span>
-                  </div>
-
-                  <div className="review-actions">
-                    <button
-                      className="approve-button"
-                      onClick={() => approveImport(task)}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      className="reject-button"
-                      onClick={() => rejectImport(task.id)}
-                    >
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </section>
+          <ReviewImports
+            items={imports}
+            course={reviewCourse}
+            loading={loading}
+            disabled={reviewing}
+            onReview={reviewItems}
+            onShowAll={() => setReviewCourse(null)}
+          />
         )}
 
         {activePage === "Sources" && (
           <section className="content-card">
             <h2>External Sources</h2>
             <p className="section-description">
-              Gather will retrieve information from authorized
-              university websites and APIs. The sources below
-              are placeholders and are not connected yet.
+              Connect Brightspace to import your assignments. The other
+              sources are placeholders and can't be connected yet.
             </p>
 
-            {initialSources.map((source) => (
-              <div className="source-card" key={source.name}>
+            <BrightspaceSource
+              onCourseSynced={handleCourseSynced}
+              onDisconnected={handleDisconnected}
+            />
+
+            {otherSources.map((name) => (
+              <div className="source-card" key={name}>
                 <div>
-                  <h3>{source.name}</h3>
+                  <h3>{name}</h3>
                   <p>Assignment and deadline information</p>
                 </div>
-                <span className="source-status">
-                  {source.status}
-                </span>
+                <span className="source-status">Not available yet</span>
               </div>
             ))}
           </section>

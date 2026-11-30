@@ -7,7 +7,8 @@ const {
 const {
   REVIEW_STATUS,
   ReviewError,
-  reviewStatusOf,
+  isFinalized,
+  serializeAssignment,
   getPendingReview,
   approveAssignment,
   rejectAssignment,
@@ -80,8 +81,10 @@ async function createAssignmentHandler(req, res) {
 
 /**
  * Express handler to read the authenticated user's finalized (approved)
- * assignments. Items awaiting review or rejected are left out unless the
- * body has `includeUnreviewed: true`.
+ * assignments, with dates as ISO strings. New imports awaiting review and
+ * rejected items are left out unless the body has
+ * `includeUnreviewed: true`. Approved items whose Brightspace change is
+ * awaiting review stay in the list with their approved values.
  *
  * @param {import("express").Request} req Express request object.
  * @param {import("express").Response} res Express response object.
@@ -96,9 +99,8 @@ async function readAssignmentHandler(req, res) {
 
     const includeUnreviewed = req.body?.includeUnreviewed === true;
     const all = await getAssignments(uid);
-    const assignments = includeUnreviewed ?
-      all :
-      all.filter((a) => reviewStatusOf(a) === REVIEW_STATUS.APPROVED);
+    const assignments = (includeUnreviewed ? all : all.filter(isFinalized))
+        .map((a) => serializeAssignment(a.id, a));
     return res.status(200).json({assignments});
   } catch (error) {
     console.error("❌ Error fetching assignments:", error);
