@@ -6,7 +6,7 @@ const {resolve} = require("node:path");
 const {extractPdfText} = require("../src/ingestion/pdfExtraction");
 
 test("extracts text and page numbers from a PDF", async () => {
-  const filePath = resolve(__dirname, "../../../Documents/Gather_SDD.pdf"); //check each time
+  const filePath = resolve(__dirname, "../../../Documents/Gather_SDD.pdf"); // check each time
   const pdfBuffer = await readFile(filePath);
 
   const result = await extractPdfText(pdfBuffer);

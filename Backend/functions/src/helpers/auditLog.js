@@ -8,7 +8,7 @@
  *
  *   kind: "api_call" — one per outbound HTTP request to Brightspace,
  *     written by brightspaceFetch(). It wraps every call (OAuth token,
- *     refresh, revoke, and all data API GETs), so a call can't skip logging.
+ *     refresh, and all data API GETs), so a call can't skip logging.
  *     Network failures and 429 retries are logged too.
  *
  *   kind: "event" — user-level actions such as connecting, disconnecting

@@ -5,7 +5,7 @@
  *
  *   POST /brightspace/connect     — Start the OAuth flow (returns authorize URL)
  *   GET  /brightspace/callback    — Brightspace redirects here after user consent
- *   POST /brightspace/disconnect  — Revoke tokens + delete all Brightspace data
+ *   POST /brightspace/disconnect  — Delete tokens + all Brightspace data
  *   GET  /brightspace/status      — Check if user has an active connection
  *   POST /brightspace/sync        — Save found items as assignments for review
  *   POST /brightspace/courses/:orgUnitId/sync — Same, for one course
@@ -36,15 +36,14 @@ const {
 const {
   savePendingAuth,
   saveTokens,
-  getRefreshToken,
   isConnected,
   clearBrightspaceData,
 } = require("../helpers/brightspaceTokens");
 
 const {
+  getTestLoginUrl,
   buildAuthorizeUrl,
   exchangeCodeForTokens,
-  revokeToken,
 } = require("../helpers/brightspaceClient");
 
 const {logBrightspaceEvent} = require("../helpers/auditLog");
@@ -81,6 +80,10 @@ const {saveImportedAssignments, getPendingReview} = require("../helpers/assignme
  * Brightspace session expired. Unlike disconnecting first, this keeps
  * their assignments.
  *
+ * Returns `{authorizeUrl, testLoginUrl}`. On the Brightspace test site,
+ * the user must sign in at testLoginUrl before opening authorizeUrl; on
+ * production it's null.
+ *
  * @param {import("express").Request} req Express request.
  * @param {import("express").Response} res Express response.
  * @return {Promise<import("express").Response>}
@@ -115,7 +118,7 @@ async function connectHandler(req, res) {
 
     await logBrightspaceEvent({uid, action: "connect_started"});
 
-    return res.status(200).json({authorizeUrl});
+    return res.status(200).json({authorizeUrl, testLoginUrl: getTestLoginUrl()});
   } catch (error) {
     console.error("❌ Error starting Brightspace OAuth:", error);
     await logBrightspaceEvent({
@@ -226,14 +229,12 @@ async function callbackHandler(req, res) {
 /**
  * Disconnects Brightspace and deletes all associated data.
  *
- * Per ITS requirements #2 and #4:
- *   - Revoke the tokens at Brightspace so they can't be used again.
- *   - Delete all stored tokens from our database.
- *   - Delete all Brightspace-sourced assignments.
+ * Deletes the stored tokens, so Gather can't use them again, and all
+ * Brightspace-sourced assignments.
  *
- * The user can also revoke from Brightspace's side (My Settings >
- * Account Settings > Application Settings > Remove App), but this
- * endpoint handles it from within Gather.
+ * Brightspace documents no token revocation endpoint, so this can't revoke
+ * access on its side. Users do that themselves: Account Settings > Manage
+ * applications registered with OAuth 2.0 > Remove App.
  *
  * @param {import("express").Request} req Express request.
  * @param {import("express").Response} res Express response.
@@ -246,30 +247,19 @@ async function disconnectHandler(req, res) {
       return res.status(401).json({error: "Unauthorized"});
     }
 
-    // 1. Retrieve the refresh token so we can revoke it at Brightspace
-    const refreshToken = await getRefreshToken(uid);
-    if (refreshToken) {
-      try {
-        await revokeToken(refreshToken, uid);
-      } catch (revokeError) {
-        // Log but don't fail — we still want to clean up locally
-        console.error("⚠️ Token revocation failed:", revokeError);
-      }
-    }
-
-    // 2. Delete all Brightspace auth data from Firestore
+    // 1. Delete all Brightspace auth data from Firestore
     await clearBrightspaceData(uid);
 
-    // 3. Delete all Brightspace-sourced assignments for this user
+    // 2. Delete all Brightspace-sourced assignments for this user
     const deletedAssignments = await deleteBrightspaceAssignments(uid);
 
     await logBrightspaceEvent({
       uid, action: "disconnected",
-      details: {tokenRevoked: !!refreshToken, deletedAssignments},
+      details: {deletedAssignments},
     });
 
     return res.status(200).json({
-      message: "Brightspace disconnected. All associated data has been deleted.",
+      message: "Brightspace disconnected. Gather's stored tokens and Brightspace assignments were deleted.",
     });
   } catch (error) {
     console.error("❌ Error disconnecting Brightspace:", error);

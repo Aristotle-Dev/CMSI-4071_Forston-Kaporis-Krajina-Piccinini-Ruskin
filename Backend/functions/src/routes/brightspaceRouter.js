@@ -5,7 +5,7 @@
  *
  *   POST /brightspace/connect       [authenticated]  Start OAuth flow
  *   GET  /brightspace/callback      [public]         OAuth redirect target
- *   POST /brightspace/disconnect    [authenticated]  Revoke + delete data
+ *   POST /brightspace/disconnect    [authenticated]  Delete tokens + data
  *   GET  /brightspace/status        [authenticated]  Check connection state
  *   GET  /brightspace/courses       [authenticated]  List enrolled courses
  *   GET  /brightspace/courses/:orgUnitId/assignments  [authenticated]

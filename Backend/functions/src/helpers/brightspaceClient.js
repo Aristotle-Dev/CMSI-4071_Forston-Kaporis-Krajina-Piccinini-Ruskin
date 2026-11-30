@@ -6,7 +6,9 @@
  *   1. Building the authorization URL (what the user's browser navigates to).
  *   2. Exchanging an authorization code for tokens.
  *   3. Refreshing an expired access token.
- *   4. Revoking tokens on disconnect.
+ *
+ * Brightspace documents no token revocation endpoint. Users remove access
+ * on its side under Account Settings (see disconnectHandler).
  *
  * Credentials come from Google Cloud Secret Manager (see ../params.js):
  *   BRIGHTSPACE_CLIENT_ID       — OAuth app client ID (from ITS)
@@ -14,7 +16,8 @@
  *
  * Non-secret settings come from environment variables, loaded by Firebase
  * from functions/.env.<projectId> (e.g. .env.gather-0):
- *   BRIGHTSPACE_BASE_URL        — e.g. "https://lmu.brightspace.com"
+ *   BRIGHTSPACE_BASE_URL        — site for API calls; must be the one the
+ *                                 OAuth app is registered on
  *   BRIGHTSPACE_REDIRECT_URI    — must EXACTLY match the redirect URI
  *                                 registered on the Brightspace OAuth app
  *   BRIGHTSPACE_SCOPES          — space-separated scopes
@@ -24,6 +27,14 @@
 
 const {brightspaceFetch} = require("./auditLog");
 const {brightspaceClientId, brightspaceClientSecret} = require("../params");
+
+// D2L's OAuth server. These endpoints are not on the school's own site:
+// https://docs.valence.desire2learn.com/basic/oauth2.html
+const AUTHORIZE_URL = "https://auth.brightspace.com/oauth2/auth";
+const TOKEN_URL = "https://auth.brightspace.com/core/connect/token";
+
+// LMU's Brightspace test site, which needs a separate test account.
+const TEST_SITE_HOST = "lmutest.brightspace.com";
 
 /**
  * Returns Brightspace OAuth configuration from secrets + environment.
@@ -51,10 +62,25 @@ function getConfig() {
 
   return {
     ...required,
-    authorizeUrl: `${required.baseUrl}/d2l/api/oauth2/authorize`,
-    tokenUrl: `${required.baseUrl}/d2l/api/oauth2/token`,
-    revokeUrl: `${required.baseUrl}/d2l/api/oauth2/revoke`,
+    authorizeUrl: AUTHORIZE_URL,
+    tokenUrl: TOKEN_URL,
   };
+}
+
+/**
+ * Returns the test site's own login page, or null on production.
+ *
+ * LMU single sign-on uses the person's real LMU account, which doesn't
+ * exist on the test site. `noredirect=1` skips it, so they can sign in
+ * with a test account before opening the authorize URL.
+ *
+ * @return {string|null}
+ */
+function getTestLoginUrl() {
+  const {baseUrl} = getConfig();
+  return new URL(baseUrl).hostname === TEST_SITE_HOST ?
+    `${baseUrl}/d2l/login?noredirect=1` :
+    null;
 }
 
 /**
@@ -189,47 +215,10 @@ async function refreshAccessToken(refreshToken, uid) {
   };
 }
 
-/**
- * Revokes a token at Brightspace's revocation endpoint.
- *
- * Called when a user disconnects Brightspace from within Gather.
- * Per ITS requirement #2, revocation should "take effect immediately."
- *
- * @param {string} token The refresh token to revoke.
- * @param {string} [uid] Firebase user ID (for audit logging).
- * @return {Promise<void>}
- */
-async function revokeToken(token, uid) {
-  const config = getConfig();
-
-  const body = new URLSearchParams({
-    token: token,
-    token_type_hint: "refresh_token",
-  });
-
-  const response = await brightspaceFetch(config.revokeUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Authorization": "Basic " + Buffer.from(
-          `${config.clientId}:${config.clientSecret}`,
-      ).toString("base64"),
-    },
-    body: body.toString(),
-  }, {uid, action: "token_revoke"});
-
-  // RFC 7009: revocation endpoint returns 200 even if the token was
-  // already invalid.  We only throw on unexpected errors.
-  if (!response.ok) {
-    const errorBody = await response.text();
-    console.error(`Token revocation returned ${response.status}: ${errorBody}`);
-  }
-}
-
 module.exports = {
   getConfig,
+  getTestLoginUrl,
   buildAuthorizeUrl,
   exchangeCodeForTokens,
   refreshAccessToken,
-  revokeToken,
 };
