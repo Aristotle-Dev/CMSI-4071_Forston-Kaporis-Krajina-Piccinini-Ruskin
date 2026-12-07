@@ -1,3 +1,4 @@
+
 import { useState } from "react";
 import {
   createUserWithEmailAndPassword,
@@ -5,6 +6,7 @@ import {
 } from "firebase/auth";
 import { api } from "./api";
 import { auth } from "./firebase";
+import ResetPassword from "./ResetPassword";
 
 const ERROR_MESSAGES = {
   "auth/invalid-credential": "Wrong email or password.",
@@ -23,6 +25,7 @@ function SignIn() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [showResetPassword, setShowResetPassword] = useState(false);
 
   async function handleSubmit(event) {
     event.preventDefault();
@@ -47,6 +50,10 @@ function SignIn() {
     api("POST", "/users/login").catch((err) =>
       console.error("Couldn't sync user profile:", err)
     );
+  }
+
+  if (showResetPassword) {
+    return <ResetPassword onBack={() => setShowResetPassword(false)} />;
   }
 
   return (
@@ -77,6 +84,13 @@ function SignIn() {
 
         {error && <p className="notice error" role="alert">{error}</p>}
 
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => setShowResetPassword(true)}
+        >
+          Forgot password?
+        </button>
         <button className="add-button" type="submit" disabled={busy}>
           {busy ? "Please wait…" : isNewUser ? "Create account" : "Sign in"}
         </button>

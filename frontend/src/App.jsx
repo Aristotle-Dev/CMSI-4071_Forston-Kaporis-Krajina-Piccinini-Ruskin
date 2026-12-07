@@ -1,6 +1,10 @@
-
 import { useEffect, useState } from "react";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import {
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  signOut,
+  updateProfile,
+} from "firebase/auth";
 import { api } from "./api";
 import { toDateKey, toTask } from "./assignments";
 import BrightspaceSource from "./BrightspaceSource";
@@ -280,6 +284,7 @@ function Workspace({ user }) {
     "My Tasks",
     "Review Imports",
     "Sources",
+    "Settings",
   ];
 
   return (
@@ -329,13 +334,17 @@ function Workspace({ user }) {
             <p className="eyebrow">YOUR WORKSPACE</p>
             <h1>{activePage}</h1>
             <p className="subtitle">
-              Your assignments, deadlines, and tasks in one place.
+              {activePage === "Settings"
+                ? "Manage your Gather account."
+                : "Your assignments, deadlines, and tasks in one place."}
             </p>
           </div>
 
-          <button className="add-button" onClick={addTask}>
-            + Add Task
-          </button>
+          {activePage !== "Settings" && (
+            <button className="add-button" onClick={addTask}>
+              + Add Task
+            </button>
+          )}
         </header>
 
         {notice && (
@@ -446,6 +455,8 @@ function Workspace({ user }) {
           />
         )}
 
+        {activePage === "Settings" && <Settings user={user} />}
+
         {activePage === "Sources" && (
           <section className="content-card">
             <h2>External Sources</h2>
@@ -471,7 +482,7 @@ function Workspace({ user }) {
           </section>
         )}
       </main>
-
+      
       {/* CALENDAR TOGGLE */}
       <button
         className={`calendar-toggle ${calendarOpen ? "open" : ""}`}
@@ -592,6 +603,247 @@ function Workspace({ user }) {
           )}
         </section>
       </aside>
+    </div>
+  );
+}
+
+function Settings({ user }) {
+  const [displayName, setDisplayName] = useState(user.displayName ?? "");
+  const [openSection, setOpenSection] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState(null);
+
+  async function runAction(action, successMessage, errorMessage) {
+    setBusy(true);
+    setNotice(null);
+
+    try {
+      await action();
+      if (successMessage) {
+        setNotice({ type: "success", text: successMessage });
+      }
+    } catch {
+      setNotice({ type: "error", text: errorMessage });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function saveProfile(event) {
+    event.preventDefault();
+    const name = displayName.trim();
+
+    return runAction(
+      async () => {
+        await updateProfile(user, { displayName: name || null });
+        setDisplayName(name);
+      },
+      "Your profile was saved.",
+      "We couldn't save your profile. Please try again."
+    );
+  }
+
+  function sendResetLink() {
+    return runAction(
+      () => sendPasswordResetEmail(auth, user.email),
+      "Check your inbox and spam folder for a password reset link.",
+      "We couldn't send a reset link. Please try again."
+    );
+  }
+
+  return (
+    <section className="gather-settings" aria-label="Account settings">
+      <style>{`
+        .gather-settings { display: grid; gap: 14px; max-width: 720px; }
+        .gather-settings-item {
+          min-width: 0;
+          background: #fff;
+          border: 1px solid #e5e4ef;
+          border-radius: 16px;
+          box-shadow: 0 3px 12px #27204308;
+        }
+        .gather-settings-item.is-open { border-color: #c9c1f1; }
+        .gather-settings-trigger {
+          display: grid;
+          grid-template-columns: 44px minmax(0, 1fr) auto;
+          align-items: center;
+          gap: 14px;
+          width: 100%;
+          padding: 16px 18px;
+          border: 0;
+          border-radius: 15px;
+          background: transparent;
+          color: #242c43;
+          text-align: left;
+          cursor: pointer;
+        }
+        .gather-settings-trigger:hover,
+        .gather-settings-trigger[aria-expanded="true"] { background: #f6f3ff; }
+        .gather-settings-trigger:focus-visible,
+        .gather-settings input:focus-visible,
+        .gather-settings-action:focus-visible {
+          outline: 2px solid #6654cc;
+          outline-offset: 3px;
+        }
+        .gather-settings-icon {
+          display: grid;
+          place-items: center;
+          width: 44px;
+          height: 44px;
+          border-radius: 12px;
+          background: #eee9ff;
+          color: #5946bb;
+          font-size: 19px;
+        }
+        .gather-settings-title { display: block; font-weight: 700; }
+        .gather-settings-description {
+          display: block;
+          margin-top: 4px;
+          color: #58627a;
+          font-size: 14px;
+        }
+        .gather-settings-chevron {
+          color: #5946bb;
+          transition: transform 150ms ease;
+        }
+        .gather-settings-trigger[aria-expanded="true"] .gather-settings-chevron {
+          transform: rotate(180deg);
+        }
+        .gather-settings-panel {
+          padding: 18px;
+          border-top: 1px solid #eeedf5;
+          overflow-wrap: anywhere;
+        }
+        .gather-settings-panel p { margin: 0 0 14px; }
+        .gather-settings-form { display: grid; gap: 10px; justify-items: start; }
+        .gather-settings-form input {
+          width: min(100%, 360px);
+          min-height: 44px;
+          padding: 10px 12px;
+          border: 1px solid #d5d3e4;
+          border-radius: 10px;
+        }
+        .gather-settings-action { min-height: 44px; }
+        .gather-settings-sign-out {
+          padding: 8px 16px;
+          border: 1px solid #ecc8cf;
+          border-radius: 10px;
+          background: #fff5f6;
+          color: #9b263a;
+          cursor: pointer;
+        }
+        .gather-settings-action:disabled { opacity: .65; cursor: wait; }
+        @media (prefers-reduced-motion: reduce) {
+          .gather-settings-chevron { transition: none; }
+        }
+      `}</style>
+
+      <SettingsOption
+        id="profile"
+        icon="●"
+        title="Account details"
+        description="View your email and edit your display name"
+        openSection={openSection}
+        setOpenSection={setOpenSection}
+      >
+        <p>Signed in as <strong>{user.email}</strong></p>
+        <form className="gather-settings-form" onSubmit={saveProfile}>
+          <label htmlFor="settings-display-name">Display name</label>
+          <input
+            id="settings-display-name"
+            type="text"
+            autoComplete="nickname"
+            value={displayName}
+            onChange={(event) => setDisplayName(event.target.value)}
+            disabled={busy}
+          />
+          <button className="add-button gather-settings-action" type="submit" disabled={busy}>
+            Save profile
+          </button>
+        </form>
+      </SettingsOption>
+
+      <SettingsOption
+        id="password"
+        icon="✦"
+        title="Password"
+        description="Request a password reset link"
+        openSection={openSection}
+        setOpenSection={setOpenSection}
+      >
+        <p>Gather will send a reset link to your sign-in email.</p>
+        <button
+          className="add-button gather-settings-action"
+          type="button"
+          onClick={sendResetLink}
+          disabled={busy || !user.email}
+        >
+          Send reset link
+        </button>
+      </SettingsOption>
+
+      <SettingsOption
+        id="session"
+        icon="↪"
+        title="Sign out"
+        description="End your current Gather session"
+        openSection={openSection}
+        setOpenSection={setOpenSection}
+      >
+        <p>Sign out of Gather on this device?</p>
+        <button
+          className="gather-settings-action gather-settings-sign-out"
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            runAction(
+              () => signOut(auth),
+              null,
+              "We couldn't sign you out. Please try again."
+            )
+          }
+        >
+          Sign out
+        </button>
+      </SettingsOption>
+
+      {notice && (
+        <p
+          className={`notice ${notice.type}`}
+          role={notice.type === "error" ? "alert" : "status"}
+        >
+          {notice.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function SettingsOption({
+  id, icon, title, description, openSection, setOpenSection, children,
+}) {
+  const expanded = openSection === id;
+  const panelId = `settings-panel-${id}`;
+
+  return (
+    <div className={`gather-settings-item ${expanded ? "is-open" : ""}`}>
+      <button
+        className="gather-settings-trigger"
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setOpenSection(expanded ? null : id)}
+      >
+        <span className="gather-settings-icon" aria-hidden="true">{icon}</span>
+        <span>
+          <span className="gather-settings-title">{title}</span>
+          <span className="gather-settings-description">{description}</span>
+        </span>
+        <span className="gather-settings-chevron" aria-hidden="true">⌄</span>
+      </button>
+      <div id={panelId} className="gather-settings-panel" hidden={!expanded}>
+        {children}
+      </div>
     </div>
   );
 }
