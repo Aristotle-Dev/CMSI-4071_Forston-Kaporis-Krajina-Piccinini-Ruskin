@@ -7,6 +7,12 @@
  *       ──parseLlmResponse────────▶ validated items
  *       ──saveImportedAssignments─▶ users/{uid}/assignments (pending_review)
  *
+ * The first LLM call also sees a numbered list of same-site links
+ * (candidateLinks). If it can't work out the due dates (e.g. the page says
+ * "Week 05" but never gives the term's dates), it may ask for up to
+ * MAX_EXTRA_PAGES of them by number; Gemini then gets one more call with
+ * the main page plus those pages. Never more than two calls per import.
+ *
  * Nothing becomes final here. Items go into the same review queue as
  * Brightspace imports; the user approves (keeps) or rejects each one with
  * POST /assignments/review/approve|reject.
@@ -21,6 +27,7 @@ const crypto = require("crypto");
 const {db, FieldValue} = require("../config.js");
 const {extractWebsite} = require("../ingestion/webExtraction");
 const {toPageText} = require("../ingestion/pageText");
+const {candidateLinks} = require("../ingestion/linkCandidates");
 const {
   LlmError,
   DEFAULT_MODEL,
@@ -33,6 +40,8 @@ const {saveImportedAssignments, getPendingReview} = require("./assignmentReview"
 
 // Per-user cap so one account can't use up the shared free LLM quota.
 const DAILY_IMPORT_LIMIT = 25;
+// Pages the LLM may ask to read after the main page, in one extra round.
+const MAX_EXTRA_PAGES = 2;
 
 /**
  * Error whose message is safe to show to the user.
@@ -110,6 +119,96 @@ function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
 }
 
 /**
+ * One LLM call over `pages` (main page first).
+ *
+ * @return {Promise<{parsed: Object, truncated: boolean}>}
+ */
+async function askLlm({pages, links, timeZone, apiKey, model, llm}) {
+  let truncated = false;
+  const promptPages = pages.map((page) => {
+    const result = toPageText(page);
+    truncated = truncated || result.truncated;
+    return {url: page.sourceUrl, title: page.title, text: result.text};
+  });
+  const raw = await llm({
+    apiKey,
+    model,
+    userPrompt: buildUserPrompt({pages: promptPages, links, today: todayIn(timeZone)}),
+  });
+  return {parsed: parseLlmResponse(raw, {timeZone}), truncated};
+}
+
+/**
+ * Fetches the links the LLM asked for. Numbers not on the list, pages that
+ * fail, redirect off the site, or have no text are skipped.
+ *
+ * @return {Promise<Array<Object>>} Extracted pages.
+ */
+async function readRequestedPages(page, links, numbers, fetchPage) {
+  const byNumber = new Map(links.map((link) => [link.n, link]));
+  const picked = numbers.map((n) => byNumber.get(n)).filter(Boolean).slice(0, MAX_EXTRA_PAGES);
+  const host = new URL(page.sourceUrl).host;
+  const results = await Promise.allSettled(picked.map((link) => fetchPage(link.url)));
+  const pages = [];
+  results.forEach((result, i) => {
+    if (result.status === "rejected") {
+      console.warn("Linked page unreadable", {url: picked[i].url, error: result.reason?.message});
+      return;
+    }
+    const extra = result.value;
+    if (new URL(extra.sourceUrl).host !== host || extra.sourceUrl === page.sourceUrl || !extra.hasText) return;
+    if (pages.some((p) => p.sourceUrl === extra.sourceUrl)) return;
+    pages.push(extra);
+  });
+  return pages;
+}
+
+/**
+ * Asks the LLM for the assignments on `page`, reading up to
+ * MAX_EXTRA_PAGES linked pages if it says it needs them.
+ *
+ * @param {Object} page From extractWebsite().
+ * @param {Object} args
+ * @param {string} args.timeZone
+ * @param {string} args.apiKey
+ * @param {string} [args.model]
+ * @param {Function} [args.fetchPage] Injectable for offline tests only.
+ * @param {Function} [args.llm] Injectable for offline tests only.
+ * @return {Promise<{parsed: Object, extraPages: Array<Object>,
+ *   warnings: string[]}>}
+ */
+async function findAssignments(page, {
+  timeZone, apiKey, model = DEFAULT_MODEL, fetchPage = extractWebsite, llm = callGemini,
+}) {
+  const links = candidateLinks(page);
+  const first = await askLlm({pages: [page], links, timeZone, apiKey, model, llm});
+  let {parsed, truncated} = first;
+  let extraPages = [];
+  const warnings = [];
+
+  if (parsed.followLinks.length) {
+    const pages = await readRequestedPages(page, links, parsed.followLinks, fetchPage);
+    if (!pages.length) {
+      warnings.push("Gather couldn't open the linked pages it needed, so some dates may be missing.");
+    } else {
+      try {
+        const second = await askLlm({pages: [page, ...pages], links: [], timeZone, apiKey, model, llm});
+        ({parsed} = second);
+        truncated = truncated || second.truncated;
+        extraPages = pages;
+      } catch (error) {
+        if (!(error instanceof LlmError)) throw error;
+        // Keep the first answer rather than failing the whole import.
+        warnings.push("Gather couldn't read the linked pages, so some dates may be missing.");
+      }
+    }
+  }
+  if (parsed.missingInfo) console.info("Website import missing info", {missingInfo: parsed.missingInfo});
+  if (truncated) warnings.unshift("The page was very long, so only the first part was read.");
+  return {parsed, extraPages, warnings};
+}
+
+/**
  * Runs the full pipeline for one URL.
  *
  * @param {string} uid Firebase user ID.
@@ -136,15 +235,9 @@ async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, api
         "No readable text was found on that page. It may need a sign-in or JavaScript to load.", 422);
   }
 
-  const {text, truncated} = toPageText(page);
-  const raw = await callGemini({
-    apiKey,
-    model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
-    userPrompt: buildUserPrompt({
-      pageText: text, url: page.sourceUrl, title: page.title, today: todayIn(timeZone),
-    }),
+  const {parsed, extraPages, warnings} = await findAssignments(page, {
+    timeZone, apiKey, model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
   });
-  const parsed = parseLlmResponse(raw, {timeZone});
 
   const sourceUrl = page.requestedUrl;
   const items = toImportItems(parsed.assignments, {
@@ -154,16 +247,20 @@ async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, api
   });
   const counts = await saveImportedAssignments(uid, items);
 
-  const warnings = [];
-  if (truncated) warnings.push("The page was very long, so only the first part was read.");
   if (items.some((i) => !i.dueAt)) warnings.push("Some items have no due date on the page.");
 
   const pending = (await getPendingReview(uid)).filter((a) => a.sourceUrl === sourceUrl);
   console.info("Website import", {uid, host: new URL(sourceUrl).host, found: items.length,
-    dropped: parsed.dropped, ...counts});
+    dropped: parsed.dropped, extraPages: extraPages.length, ...counts});
 
   return {
-    source: {url: sourceUrl, title: page.title || null, courseName: courseName || parsed.courseName},
+    source: {
+      url: sourceUrl,
+      title: page.title || null,
+      courseName: courseName || parsed.courseName,
+      // Linked pages that were also read to fill in dates.
+      pagesRead: extraPages.map((p) => ({url: p.sourceUrl, title: p.title || null})),
+    },
     found: items.length,
     counts,
     warnings,
@@ -176,6 +273,8 @@ module.exports = {
   WebsiteImportError,
   LlmError,
   DAILY_IMPORT_LIMIT,
+  MAX_EXTRA_PAGES,
   // exported for tests
   toImportItems,
+  findAssignments,
 };

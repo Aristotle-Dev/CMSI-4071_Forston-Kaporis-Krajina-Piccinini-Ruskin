@@ -41,5 +41,6 @@ app.use("/websites", websiteRouter);
 // URL (and therefore the Brightspace OAuth redirect URI) stays stable:
 //   https://us-central1-gather-0.cloudfunctions.net/api/brightspace/callback
 // The secrets list mounts Secret Manager values for this function.
-// Website imports wait on a page fetch plus an LLM call, so allow 2 minutes.
-exports.api = onRequest({region: "us-central1", secrets: apiSecrets, timeoutSeconds: 120}, app);
+// Website imports can make up to two LLM calls (60 s timeout each) plus
+// page fetches, so allow 5 minutes.
+exports.api = onRequest({region: "us-central1", secrets: apiSecrets, timeoutSeconds: 300}, app);

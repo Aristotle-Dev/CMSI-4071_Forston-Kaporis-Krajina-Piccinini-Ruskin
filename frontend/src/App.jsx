@@ -254,15 +254,20 @@ function Workspace({ user }) {
       return;
     }
     const waiting = result.assignments.length;
+    const extraPages = result.source.pagesRead?.length || 0;
     setNotice({
       type: "success",
       text: [
         `Found ${result.found} items on ${page}.`,
+        extraPages > 0 &&
+          `Also read ${extraPages} linked page${extraPages > 1 ? "s" : ""} for dates.`,
         waiting > 0
           ? `${waiting} are waiting for your review.`
           : "You've already reviewed all of them.",
         ...result.warnings,
-      ].join(" "),
+      ]
+        .filter(Boolean)
+        .join(" "),
     });
     setActivePage((current) =>
       current === "Sources" && waiting > 0 ? "Review Imports" : current

@@ -85,7 +85,7 @@ function WebsiteSource({ onImported }) {
         </button>
         {working && (
           <p className="section-description" role="status">
-            This can take up to a minute.
+            This can take up to two minutes.
           </p>
         )}
       </form>
