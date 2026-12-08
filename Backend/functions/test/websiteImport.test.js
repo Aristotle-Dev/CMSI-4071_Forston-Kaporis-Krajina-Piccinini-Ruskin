@@ -276,6 +276,7 @@ test("candidate links: same site, pages only, parents first, deduplicated, numbe
     {n: 2, text: "(site home page)", url: "https://a.example/"},
     {n: 3, text: "Proposal", url: "https://a.example/cmsi/proposal.html"},
     {n: 4, text: "Plan", url: "https://a.example/cmsi/projplan.html"},
+    {n: 5, text: "Sample [PDF]", url: "https://a.example/sample/01_RFP.pdf"},
   ]);
   assert.equal(candidateLinks(page, {max: 1}).length, 1);
 });
@@ -392,4 +393,31 @@ test("import items get stable IDs; repeated titles stay distinct", () => {
   // A different page gives different IDs.
   const other = toImportItems(assignments, {...source, sourceUrl: "https://other.example/"});
   assert.notEqual(other[2].id, items[2].id);
+});
+
+test("uploaded PDFs get IDs from the file contents and no URL", () => {
+  const base = {type: "homework", description: null, evidence: "row", confidence: 0.8, dueTimeStated: false};
+  const assignments = [{...base, title: "Homework 1", dueAt: new Date("2026-12-08T08:00:00Z")}];
+  const file = {name: "syllabus.pdf", sha256: "a".repeat(64)};
+  const source = {sourceUrl: null, file, pageTitle: "Syllabus", courseName: null};
+  const [item] = toImportItems(assignments, source);
+  assert.match(item.id, /^pdf_[0-9a-f]{32}$/);
+  assert.equal(item.source, "pdf");
+  assert.equal(item.sourceUrl, null);
+  assert.equal(item.extraction.fileName, "syllabus.pdf");
+  assert.equal(item.extraction.fileSha256, file.sha256);
+  assert.equal(toImportItems(assignments, source)[0].id, item.id);
+  const edited = toImportItems(assignments, {...source, file: {...file, sha256: "b".repeat(64)}});
+  assert.notEqual(edited[0].id, item.id);
+});
+
+test("findAssignments offers no links for an uploaded PDF and ignores followLinks", async () => {
+  const {llm, prompts} = fakeLlm({assignments: [proposal(null)], missingInfo: "No dates.", followLinks: [1]});
+  const fetchPage = async () => assert.fail("should not fetch");
+  const upload = {...overview, sourceType: "pdf", sourceUrl: null, links: []};
+  const result = await findAssignments(upload, {timeZone: tz, apiKey: "k", llm, fetchPage});
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /URL: \(uploaded PDF file\)/);
+  assert.match(prompts[0], /return followLinks as \[\]/);
+  assert.deepEqual(result.warnings, []);
 });

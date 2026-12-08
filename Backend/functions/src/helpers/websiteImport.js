@@ -2,6 +2,8 @@
  * Website import pipeline:
  *
  *   URL ──fetchWebsite/extractHtml──▶ structured page
+ *       (a URL that serves a PDF, or an uploaded PDF, goes through
+ *       extractPdf instead, which gives the same structure)
  *       ──toPageText──────────────▶ plain text
  *       ──callGemini──────────────▶ JSON suggestions
  *       ──parseLlmResponse────────▶ validated items
@@ -27,12 +29,16 @@
  * Document IDs are stable (web_{hash of URL + title}), so importing the
  * same page again updates its items instead of duplicating them, a changed
  * due date on an approved item comes back as a "changed" review, and a
- * rejected item stays rejected.
+ * rejected item stays rejected. Uploaded PDFs have no URL: their IDs are
+ * pdf_{hash of file contents + title}, so the same file uploaded again
+ * updates its items; an edited file is a new source. Uploads can't follow
+ * links (there is no site to stay on).
  */
 
 const crypto = require("crypto");
 const {db, FieldValue} = require("../config.js");
 const {extractWebsite} = require("../ingestion/webExtraction");
+const {extractPdf} = require("../ingestion/pdfExtraction");
 const {toPageText} = require("../ingestion/pageText");
 const {candidateLinks} = require("../ingestion/linkCandidates");
 const {
@@ -93,10 +99,12 @@ function hashId(...parts) {
  * due date added to their ID so each one is kept.
  *
  * @param {Array<Object>} assignments From parseLlmResponse().
- * @param {{sourceUrl: string, pageTitle: string, courseName: string|null}} source
+ * @param {{sourceUrl: string|null, file?: {name: string, sha256: string}|null,
+ *   pageTitle: string, courseName: string|null}} source Either sourceUrl
+ *   (a web page or PDF link) or file (an uploaded PDF).
  * @return {Array<Object>}
  */
-function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
+function toImportItems(assignments, {sourceUrl, file = null, pageTitle, courseName}) {
   const titleCounts = new Map();
   for (const a of assignments) {
     const key = a.title.toLowerCase();
@@ -108,12 +116,12 @@ function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
       `${titleKey}|${a.dueAt ? a.dueAt.toISOString() : ""}` :
       titleKey;
     return {
-      id: `web_${hashId(sourceUrl, idKey)}`,
+      id: file ? `pdf_${hashId(file.sha256, idKey)}` : `web_${hashId(sourceUrl, idKey)}`,
       title: a.title,
       dueAt: a.dueAt,
       type: a.type,
-      source: "website",
-      sourceUrl,
+      source: file ? "pdf" : "website",
+      sourceUrl: file ? null : sourceUrl,
       courseId: null,
       courseName,
       confidence: a.confidence,
@@ -124,6 +132,8 @@ function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
         dueTimeStated: a.dueTimeStated,
         // Week number the date was worked out from (term start date), or null.
         dueFromWeek: a.dueFromWeek ?? null,
+        // Uploaded PDFs: which file the item came from.
+        ...(file && {fileName: file.name, fileSha256: file.sha256}),
       },
     };
   });
@@ -139,7 +149,7 @@ async function askLlm({pages, links, timeZone, termStart, apiKey, model, llm}) {
   const promptPages = pages.map((page) => {
     const result = toPageText(page);
     truncated = truncated || result.truncated;
-    return {url: page.sourceUrl, title: page.title, text: result.text};
+    return {url: page.sourceUrl || "(uploaded PDF file)", title: page.title, text: result.text};
   });
   const raw = await llm({
     apiKey,
@@ -192,13 +202,14 @@ async function readRequestedPages(page, links, numbers, fetchPage) {
 async function findAssignments(page, {
   timeZone, termStart = null, apiKey, model = DEFAULT_MODEL, fetchPage = extractWebsite, llm = callGemini,
 }) {
-  const links = candidateLinks(page);
+  // Uploaded files have no site whose pages could be read.
+  const links = page.sourceUrl ? candidateLinks(page) : [];
   const first = await askLlm({pages: [page], links, timeZone, termStart, apiKey, model, llm});
   let {raw, parsed, truncated} = first;
   let extraPages = [];
   const warnings = [];
 
-  if (parsed.followLinks.length) {
+  if (parsed.followLinks.length && links.length) {
     const pages = await readRequestedPages(page, links, parsed.followLinks, fetchPage);
     if (!pages.length) {
       warnings.push("Gather couldn't open the linked pages it needed, so some dates may be missing.");
@@ -247,15 +258,18 @@ function draftsCollection(uid) {
  * Saves the items of an LLM answer for review and builds the response.
  *
  * @param {string} uid
- * @param {Object} draft {url, pageTitle, pagesRead, warnings}
+ * @param {Object} draft {url, file, pageTitle, pagesRead, warnings}; url is
+ *   null for an uploaded PDF, file ({name, sha256}) null for a URL.
  * @param {Object} parsed From parseLlmResponse().
  * @param {{courseName: string|null, termStart: string|null}} details
  * @return {Promise<Object>}
  */
 async function saveImport(uid, draft, parsed, {courseName, termStart}) {
-  const sourceUrl = draft.url;
+  const sourceUrl = draft.url || null;
+  const file = draft.file || null;
   const course = courseName || parsed.courseName;
-  const items = toImportItems(parsed.assignments, {sourceUrl, pageTitle: draft.pageTitle, courseName: course});
+  const items = toImportItems(parsed.assignments,
+      {sourceUrl, file, pageTitle: draft.pageTitle, courseName: course});
   const counts = await saveImportedAssignments(uid, items);
 
   const warnings = [...draft.warnings];
@@ -265,13 +279,17 @@ async function saveImport(uid, draft, parsed, {courseName, termStart}) {
     warnings.push("Some items have no due date on the page.");
   }
 
-  const pending = (await getPendingReview(uid)).filter((a) => a.sourceUrl === sourceUrl);
-  console.info("Website import", {uid, host: new URL(sourceUrl).host, found: items.length,
+  const fromThisSource = file ?
+    (a) => a.extraction?.fileSha256 === file.sha256 :
+    (a) => a.sourceUrl === sourceUrl;
+  const pending = (await getPendingReview(uid)).filter(fromThisSource);
+  console.info("Website import", {uid, host: sourceUrl ? new URL(sourceUrl).host : "(upload)", found: items.length,
     dropped: parsed.dropped, extraPages: draft.pagesRead.length, ...counts});
 
   return {
     source: {
       url: sourceUrl,
+      file,
       title: draft.pageTitle,
       courseName: course,
       // Linked pages that were also read to fill in dates.
@@ -311,27 +329,75 @@ async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, ter
     throw new WebsiteImportError(`Couldn't read that page: ${error.message}`, 422);
   }
   if (!page.hasText) {
-    throw new WebsiteImportError(
-        "No readable text was found on that page. It may need a sign-in or JavaScript to load.", 422);
+    throw new WebsiteImportError(page.sourceType === "pdf" ?
+      "No readable text was found in that PDF. It may be a scan; try a PDF with selectable text." :
+      "No readable text was found on that page. It may need a sign-in or JavaScript to load.", 422);
   }
+  return importPage(uid, page, {url: page.requestedUrl, file: null},
+      {courseName, timeZone, termStart, apiKey});
+}
 
+/**
+ * Runs the pipeline for an uploaded PDF (e.g. a syllabus saved from a
+ * page Gather can't open itself).
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {Object} args
+ * @param {Buffer} args.pdf File contents.
+ * @param {string} args.fileName Shown to the user; not trusted for anything.
+ * @param {string|null} args.courseName
+ * @param {string} args.timeZone
+ * @param {string|null} [args.termStart]
+ * @param {string} args.apiKey
+ * @return {Promise<Object>} As importAssignmentsFromWebsite(); source.url is
+ *   null and source.file is {name, sha256}.
+ */
+async function importAssignmentsFromPdf(uid, {pdf, fileName, courseName, timeZone, termStart = null, apiKey}) {
+  await reserveDailyImport(uid);
+
+  let page;
+  try {
+    page = await extractPdf(pdf, {fileName});
+  } catch (error) {
+    // extractPdf's errors are written for users.
+    throw new WebsiteImportError(`Couldn't read that PDF: ${error.message}`, 422);
+  }
+  if (!page.hasText) {
+    throw new WebsiteImportError(
+        "No readable text was found in that PDF. It may be a scan; try a PDF with selectable text.", 422);
+  }
+  const file = {name: fileName, sha256: crypto.createHash("sha256").update(pdf).digest("hex")};
+  return importPage(uid, page, {url: null, file}, {courseName, timeZone, termStart, apiKey});
+}
+
+/**
+ * The shared part of an import, once the source has been read.
+ *
+ * @param {string} uid
+ * @param {Object} page From extractWebsite() or extractPdf().
+ * @param {{url: string|null, file: Object|null}} source
+ * @param {Object} options {courseName, timeZone, termStart, apiKey}
+ * @return {Promise<Object>}
+ */
+async function importPage(uid, page, {url, file}, {courseName, timeZone, termStart, apiKey}) {
   const {raw, parsed, extraPages, warnings} = await findAssignments(page, {
     timeZone, termStart, apiKey, model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
   });
 
   const draft = {
-    url: page.requestedUrl,
+    url,
+    file,
     pageTitle: page.title || null,
     pagesRead: extraPages.map((p) => ({url: p.sourceUrl, title: p.title || null})),
-    warnings,
+    warnings: [...(page.sourceType === "pdf" ? page.warnings : []), ...warnings],
   };
   const needs = missingDetails(parsed, {courseName, termStart});
   if (!needs.courseName && !needs.termStart) {
     return saveImport(uid, draft, parsed, {courseName, termStart});
   }
 
-  // One draft per page, so importing it again replaces the old one.
-  const draftId = hashId(draft.url);
+  // One draft per page or file, so importing it again replaces the old one.
+  const draftId = hashId(url || `pdf:${file.sha256}`);
   await draftsCollection(uid).doc(draftId).set({
     ...draft, raw, timeZone, courseName: courseName || null, termStart: termStart || null,
     createdAtMs: Date.now(),
@@ -339,8 +405,8 @@ async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, ter
   return {
     needsDetails: needs,
     draftId,
-    source: {url: draft.url, title: draft.pageTitle, courseName: courseName || parsed.courseName,
-      pagesRead: draft.pagesRead},
+    source: {url: draft.url, file: draft.file, title: draft.pageTitle,
+      courseName: courseName || parsed.courseName, pagesRead: draft.pagesRead},
   };
 }
 
@@ -360,7 +426,7 @@ async function finishWebsiteImport(uid, {draftId, courseName, termStart}) {
   const snap = await ref.get();
   if (!snap.exists || Date.now() - snap.data().createdAtMs > DRAFT_TTL_MS) {
     if (snap.exists) await ref.delete();
-    throw new WebsiteImportError("This import has expired. Please import the page again.", 410);
+    throw new WebsiteImportError("This import has expired. Please import the page or file again.", 410);
   }
   const draft = snap.data();
   const details = {
@@ -375,6 +441,7 @@ async function finishWebsiteImport(uid, {draftId, courseName, termStart}) {
 
 module.exports = {
   importAssignmentsFromWebsite,
+  importAssignmentsFromPdf,
   finishWebsiteImport,
   WebsiteImportError,
   LlmError,

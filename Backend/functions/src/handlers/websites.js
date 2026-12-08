@@ -2,6 +2,7 @@ const {geminiApiKey} = require("../params");
 const {isValidTimeZone, parseDateOnly} = require("../ingestion/llmExtraction");
 const {
   importAssignmentsFromWebsite,
+  importAssignmentsFromPdf,
   finishWebsiteImport,
   WebsiteImportError,
   LlmError,
@@ -12,6 +13,9 @@ const DEFAULT_TIME_ZONE = "America/Los_Angeles";
 const MAX_URL_LENGTH = 2048;
 const MAX_COURSE_NAME = 120;
 const DRAFT_ID = /^[0-9a-f]{32}$/;
+// Uploaded PDFs; the frontend checks this too before sending.
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_NAME = 200;
 
 /**
  * Reads the optional courseName and termStart from a request body.
@@ -91,6 +95,73 @@ async function importWebsiteHandler(req, res) {
 }
 
 /**
+ * The uploaded file's name, safe to store and show: no folders or control
+ * characters, at most MAX_FILE_NAME characters.
+ *
+ * @param {unknown} value
+ * @return {string}
+ */
+function cleanFileName(value) {
+  const name = typeof value === "string" ?
+    // eslint-disable-next-line no-control-regex
+    value.split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, MAX_FILE_NAME) : "";
+  return name || "Uploaded PDF";
+}
+
+/**
+ * POST /websites/import-pdf?fileName=&timeZone=&courseName=&termStart=
+ *
+ * Body: the PDF itself, with Content-Type: application/pdf (at most 10 MB).
+ * The query parameters mean what they do for /websites/import; fileName is
+ * the uploaded file's name, shown during review.
+ *
+ * Reads a syllabus or schedule PDF, e.g. one saved from a page Gather can't
+ * open (sign-in, bot protection). Responds like /websites/import, including
+ * needsDetails + draftId (finish with /websites/import/finish), except that
+ * source.url is null and source.file is {name, sha256}. Linked pages are
+ * not read. Counts against the same daily limit.
+ *
+ * @param {import("express").Request} req
+ * @param {import("express").Response} res
+ * @return {Promise<import("express").Response>}
+ */
+async function importPdfHandler(req, res) {
+  const uid = req.user?.uid;
+  if (!uid) return res.status(401).json({error: "Unauthorized: Missing user authentication"});
+
+  if (!req.is("application/pdf")) {
+    return res.status(415).json({error: "Upload a PDF file (Content-Type: application/pdf)."});
+  }
+  // Cloud Functions has already read the body into req.rawBody (and may
+  // have decoded req.body as text); express.raw() fills req.body elsewhere.
+  const pdf = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.isBuffer(req.body) ? req.body : null;
+  if (!pdf || !pdf.length) return res.status(400).json({error: "The uploaded file is empty."});
+  if (pdf.length > MAX_PDF_BYTES) {
+    return res.status(413).json({error: `The PDF is larger than the ${MAX_PDF_BYTES / (1024 * 1024)} MB limit.`});
+  }
+
+  // A repeated query parameter arrives as an array: ignore it.
+  const query = (name) => (typeof req.query[name] === "string" ? req.query[name] : undefined);
+  const details = readDetails({courseName: query("courseName"), termStart: query("termStart")});
+  if (details.error) return res.status(400).json({error: details.error});
+  const timeZone = query("timeZone");
+
+  try {
+    const result = await importAssignmentsFromPdf(uid, {
+      pdf,
+      fileName: cleanFileName(query("fileName")),
+      courseName: details.courseName,
+      timeZone: isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE,
+      termStart: details.termStart,
+      apiKey: geminiApiKey.value(),
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendError(res, error);
+  }
+}
+
+/**
  * POST /websites/import/finish
  *
  * Body: {draftId, courseName?, termStart?}
@@ -124,4 +195,4 @@ async function finishWebsiteImportHandler(req, res) {
   }
 }
 
-module.exports = {importWebsiteHandler, finishWebsiteImportHandler};
+module.exports = {importWebsiteHandler, importPdfHandler, finishWebsiteImportHandler, MAX_PDF_BYTES};

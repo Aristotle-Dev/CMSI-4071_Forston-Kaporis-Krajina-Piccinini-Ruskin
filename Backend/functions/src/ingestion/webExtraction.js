@@ -1,5 +1,6 @@
 const cheerio = require("cheerio");
 const {fetchWebsite, validateUrl} = require("./webFetch");
+const {extractPdf} = require("./pdfExtraction");
 
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_BLOCKS = 10000;
@@ -120,10 +121,16 @@ function extractHtml(html, sourceUrl, contentType = "") {
   };
 }
 
+/**
+ * Fetches a URL and extracts it: a web page with extractHtml(), a PDF
+ * (e.g. a linked syllabus) with extractPdf(). Both give the same shape.
+ */
 async function extractWebsite(url) {
   const result = await fetchWebsite(url);
-  return {requestedUrl: result.requestedUrl,
-    ...extractHtml(result.html, result.sourceUrl, result.contentType)};
+  const page = result.kind === "pdf" ?
+    await extractPdf(result.body, {sourceUrl: result.sourceUrl}) :
+    extractHtml(result.body, result.sourceUrl, result.contentType);
+  return {requestedUrl: result.requestedUrl, ...page};
 }
 
 module.exports = {extractHtml, extractWebsite};

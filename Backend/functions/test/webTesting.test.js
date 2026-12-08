@@ -4,7 +4,9 @@ const {EventEmitter} = require("node:events");
 const {PassThrough} = require("node:stream");
 const http = require("node:http");
 const {extractHtml} = require("../src/ingestion/webExtraction");
-const {fetchWebsite, validateUrl, isPublicAddress, requestPage} = require("../src/ingestion/webFetch");
+const {
+  fetchWebsite, validateUrl, isPublicAddress, requestPage, blockedHint, isLoginRedirect,
+} = require("../src/ingestion/webFetch");
 
 const url = "https://course.example/schedule/";
 const publicIp = {address: "93.184.216.34", family: 4};
@@ -222,7 +224,9 @@ test("real transport pins DNS lookup and preserves the original hostname", async
 test("real transport rejects bad status, content type, compression, and excess bytes", async (t) => {
   const scenarios = [
     [{status: 404}, /HTTP 404/],
-    [{headers: {"content-type": "application/pdf"}}, /HTML page/],
+    [{headers: {"content-type": "image/png"}}, /HTML page or a PDF/],
+    [{headers: {"content-type": "application/pdf"}}, /valid PDF/],
+    [{headers: {"content-type": "application/octet-stream"}}, /HTML page or a PDF/],
     [{headers: {"content-encoding": "gzip"}}, /Compressed/],
     [{headers: {"content-length": "999"}}, /maximum HTML size/],
     [{chunks: ["123456", "789012"]}, /maximum HTML size/],
@@ -261,4 +265,83 @@ test("propagates DNS and connection failures without retrying indefinitely", asy
   });
   await assert.rejects(requestPage(new URL("http://course.example"), publicIp,
       new AbortController().signal, 1024), /Connection failed/);
+});
+
+test("explains 401/403 as a sign-in wall, bot protection, or unknown; 429 as rate limiting", () => {
+  assert.match(blockedHint(401, {}), /requires a sign-in/);
+  assert.match(blockedHint(403, {"www-authenticate": "Basic"}), /requires a sign-in/);
+  assert.match(blockedHint(403, {"server": "cloudflare", "cf-mitigated": "challenge"}), /bot protection \(Cloudflare\)/);
+  assert.match(blockedHint(403, {"server": "AkamaiGHost"}), /bot protection \(Akamai\)/);
+  assert.match(blockedHint(403, {"x-iinfo": "1-2-3"}), /bot protection \(Imperva\)/);
+  assert.match(blockedHint(403, {"x-amzn-waf-action": "block"}), /bot protection \(AWS WAF\)/);
+  assert.match(blockedHint(403, {"server": "nginx"}), /may need a sign-in or block automated readers/);
+  for (const status of [401, 403]) assert.match(blockedHint(status, {}), /save it as a PDF/);
+  assert.match(blockedHint(429, {}), /rate-limiting/);
+  assert.equal(blockedHint(404, {}), null);
+});
+
+test("real transport puts the diagnosis in the error message", async (t) => {
+  mockResponse(t, {status: 403, headers: {"server": "cloudflare", "cf-mitigated": "challenge"}});
+  await assert.rejects(requestPage(new URL("http://course.example"), publicIp,
+      new AbortController().signal, 1024), /HTTP 403\. The site's bot protection \(Cloudflare\)/);
+});
+
+test("recognizes sign-in redirect targets without flagging ordinary pages", () => {
+  for (const target of ["https://login.lmu.edu/", "https://sso.example.edu/start", "https://accounts.google.com/x",
+    "https://a.edu/cas/login?service=x", "https://a.edu/saml2/sso", "https://a.edu/wp-login.php",
+    "https://a.edu/idp/profile/SAML2"]) {
+    assert.equal(isLoginRedirect(new URL(target)), true, target);
+  }
+  for (const target of ["https://a.edu/authors/", "https://a.edu/courses/sso-design/", "https://a.edu/cmsi/login-lab.html",
+    "https://author.example.edu/"]) {
+    assert.equal(isLoginRedirect(new URL(target)), false, target);
+  }
+});
+
+test("a redirect to a sign-in page stops the fetch", async () => {
+  await assert.rejects(fetchWebsite(url, {
+    lookup,
+    request: async () => ({status: 302, headers: {location: "https://login.course.example/?next=/schedule"}}),
+  }), /redirected to a sign-in page/);
+});
+
+test("real transport accepts PDFs, including binary-typed .pdf paths, with their own size limit", async (t) => {
+  const pdf = "%PDF-1.4\nrest of file";
+  mockResponse(t, {headers: {"content-type": "application/pdf"}, chunks: [pdf]});
+  let result = await requestPage(new URL("http://course.example/syllabus"), publicIp,
+      new AbortController().signal, 10);
+  assert.equal(result.kind, "pdf");
+  assert.equal(result.body.toString(), pdf);
+  t.mock.restoreAll();
+
+  mockResponse(t, {headers: {"content-type": "application/octet-stream"}, chunks: [pdf]});
+  result = await requestPage(new URL("http://course.example/files/Syllabus.PDF"), publicIp,
+      new AbortController().signal, 10);
+  assert.equal(result.kind, "pdf");
+  t.mock.restoreAll();
+
+  mockResponse(t, {headers: {"content-type": "application/pdf", "content-length": "5000"}, chunks: [pdf]});
+  await assert.rejects(requestPage(new URL("http://course.example/a.pdf"), publicIp,
+      new AbortController().signal, 1024 * 1024, 1024), /PDF is larger than/);
+  t.mock.restoreAll();
+
+  mockResponse(t, {chunks: ["<p>Page</p>"]});
+  result = await requestPage(new URL("http://course.example/"), publicIp, new AbortController().signal, 1024);
+  assert.equal(result.kind, "html");
+});
+
+test("fetchWebsite reports the kind of document and passes the PDF limit on", async () => {
+  let limits;
+  const result = await fetchWebsite(url, {
+    lookup,
+    maxPdfBytes: 1234,
+    request: async (target, address, signal, maxBytes, maxPdfBytes) => {
+      limits = [maxBytes, maxPdfBytes];
+      return {status: 200, headers: {"content-type": "application/pdf"}, body: Buffer.from("%PDF-"), kind: "pdf"};
+    },
+  });
+  assert.equal(result.kind, "pdf");
+  assert.equal(result.body.toString(), "%PDF-");
+  assert.deepEqual(limits, [2 * 1024 * 1024, 1234]);
+  assert.equal((await fetchWebsite(url, {lookup, request: async () => page()})).kind, "html");
 });

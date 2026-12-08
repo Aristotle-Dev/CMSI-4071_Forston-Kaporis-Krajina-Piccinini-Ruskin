@@ -5,7 +5,7 @@
  * a URL. Only structural rules apply here; deciding which page is useful is
  * left to the LLM:
  *   - same site (host) as the main page;
- *   - looks like a web page (no .pdf, .docx, .java, ... files, which
+ *   - looks like a web page or a PDF (no .docx, .java, ... files, which
  *     webFetch would refuse anyway);
  *   - the page's parent folders are added, because a course's home page
  *     (often the one with real dates) is frequently not linked from its
@@ -15,7 +15,8 @@
 const MAX_CANDIDATES = 60;
 const MAX_LINK_TEXT = 100;
 // A last path segment with one of these extensions (or none) is a page.
-const PAGE_EXTENSIONS = new Set(["", "html", "htm", "xhtml", "shtml", "php", "asp", "aspx", "jsp", "cfm"]);
+// PDFs count: a course page often links its syllabus or schedule as one.
+const PAGE_EXTENSIONS = new Set(["", "html", "htm", "xhtml", "shtml", "php", "asp", "aspx", "jsp", "cfm", "pdf"]);
 
 function extensionOf(pathname) {
   const last = pathname.split("/").pop();
