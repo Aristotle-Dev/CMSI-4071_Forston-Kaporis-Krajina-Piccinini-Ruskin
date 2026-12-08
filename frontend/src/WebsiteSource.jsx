@@ -1,30 +1,44 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "./api";
 
 /**
- * Import assignments from a public course web page (syllabus, schedule).
+ * Import assignments from a public course web page (syllabus, schedule),
+ * or from a PDF the user uploads (a syllabus file, or a page saved as PDF
+ * when Gather can't open it: sign-in, bot protection).
  *
- * Gather reads the page, an AI suggests the assignments it lists, and they
- * go to Review Imports. Nothing reaches the dashboard until approved.
+ * Gather reads the page or file, an AI suggests the assignments it lists,
+ * and they go to Review Imports. Nothing reaches the dashboard until
+ * approved.
  *
- * Only the address is asked for up front. If the page doesn't say which
+ * Only the address (or file) is asked for up front. If the page doesn't say which
  * course it's for, or lists due dates by week number without the term's
  * dates, the server answers with needsDetails and this form then asks for
  * just those before the items are saved.
  *
  * onImported(result) runs after the suggestions are saved for review.
  */
+
+// Must match MAX_PDF_BYTES in Backend/functions/src/handlers/websites.js.
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+
+function isPdf(file) {
+  return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+}
+
 function WebsiteSource({ onImported }) {
   const [url, setUrl] = useState("");
   const [courseName, setCourseName] = useState("");
   const [termStart, setTermStart] = useState("");
   // {draftId, needsDetails, source} while waiting for missing details.
   const [draft, setDraft] = useState(null);
-  const [working, setWorking] = useState(false);
+  const [pdfFile, setPdfFile] = useState(null);
+  const fileInput = useRef(null);
+  // What is in progress: null, "page", "pdf" or "details".
+  const [working, setWorking] = useState(null);
   const [error, setError] = useState("");
 
-  async function run(request) {
-    setWorking(true);
+  async function run(request, task) {
+    setWorking(task);
     setError("");
     try {
       const result = await request();
@@ -33,6 +47,8 @@ function WebsiteSource({ onImported }) {
         return;
       }
       setUrl("");
+      setPdfFile(null);
+      if (fileInput.current) fileInput.current.value = "";
       setCourseName("");
       setTermStart("");
       setDraft(null);
@@ -42,7 +58,7 @@ function WebsiteSource({ onImported }) {
       // The held import is gone: start again from the address.
       if (err.status === 410) setDraft(null);
     } finally {
-      setWorking(false);
+      setWorking(null);
     }
   }
 
@@ -56,8 +72,39 @@ function WebsiteSource({ onImported }) {
       api("POST", "/websites/import", {
         url: address,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      })
+      }),
+      "page"
     );
+  }
+
+  function choosePdf(event) {
+    const file = event.target.files?.[0] || null;
+    setError("");
+    if (file && !isPdf(file)) {
+      setError("Choose a PDF file.");
+      event.target.value = "";
+      setPdfFile(null);
+      return;
+    }
+    if (file && file.size > MAX_PDF_BYTES) {
+      setError("That PDF is larger than the 10 MB limit.");
+      event.target.value = "";
+      setPdfFile(null);
+      return;
+    }
+    setPdfFile(file);
+  }
+
+  function importPdf(event) {
+    event.preventDefault();
+    if (!pdfFile) return;
+    const query = new URLSearchParams({
+      fileName: pdfFile.name,
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    });
+    // Some systems give PDFs no type; the server needs application/pdf.
+    const body = new Blob([pdfFile], { type: "application/pdf" });
+    run(() => api("POST", `/websites/import-pdf?${query}`, body), "pdf");
   }
 
   function finish(skip) {
@@ -66,7 +113,8 @@ function WebsiteSource({ onImported }) {
         draftId: draft.draftId,
         courseName: skip ? null : courseName.trim() || null,
         termStart: skip ? null : termStart || null,
-      })
+      }),
+      "details"
     );
   }
 
@@ -76,7 +124,8 @@ function WebsiteSource({ onImported }) {
   }
 
   const needs = draft?.needsDetails;
-  const pageName = draft?.source.title || draft?.source.url;
+  const pageName =
+    draft?.source.title || draft?.source.file?.name || draft?.source.url;
 
   return (
     <div className="website-source">
@@ -84,13 +133,14 @@ function WebsiteSource({ onImported }) {
         <div>
           <h3>Course Websites</h3>
           <p>
-            Paste a syllabus or schedule page. AI suggests its assignments
-            for you to review.
+            Paste a syllabus or schedule page, or upload it as a PDF. AI
+            suggests its assignments for you to review.
           </p>
         </div>
       </div>
 
       {!draft ? (
+        <>
         <form className="website-form" onSubmit={importPage}>
           <label htmlFor="website-url">Page address</label>
           <input
@@ -110,18 +160,49 @@ function WebsiteSource({ onImported }) {
             type="submit"
             disabled={working || !url.trim()}
           >
-            {working ? "Reading page…" : "Find assignments"}
+            {working === "page" ? "Reading page…" : "Find assignments"}
           </button>
-          {working && (
+          {working === "page" && (
             <p className="section-description" role="status">
               This can take up to two minutes.
             </p>
           )}
         </form>
+
+        <form className="website-form" onSubmit={importPdf}>
+          <label htmlFor="website-pdf">Or upload a PDF</label>
+          <input
+            id="website-pdf"
+            ref={fileInput}
+            type="file"
+            accept="application/pdf,.pdf"
+            onChange={choosePdf}
+            disabled={Boolean(working)}
+            aria-describedby="website-pdf-help"
+          />
+          <p id="website-pdf-help" className="field-help">
+            A syllabus or schedule, up to 10 MB. If Gather can't open a page,
+            print it to PDF from your browser and upload that.
+          </p>
+
+          <button
+            className="add-button"
+            type="submit"
+            disabled={Boolean(working) || !pdfFile}
+          >
+            {working === "pdf" ? "Reading PDF…" : "Find assignments in PDF"}
+          </button>
+          {working === "pdf" && (
+            <p className="section-description" role="status">
+              This can take up to two minutes.
+            </p>
+          )}
+        </form>
+        </>
       ) : (
         <form className="website-form" onSubmit={saveDetails}>
           <p className="section-description" role="status">
-            Gather found assignments on {pageName}, but the page doesn't say{" "}
+            Gather found assignments in {pageName}, but it doesn't say{" "}
             {needs.courseName && needs.termStart
               ? "which course it's for or when the term starts"
               : needs.courseName

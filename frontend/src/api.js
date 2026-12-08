@@ -13,20 +13,28 @@ export class ApiError extends Error {
 /**
  * Calls the Gather backend as the signed-in user. In development, Vite
  * forwards /api to the Cloud Function (see vite.config.js).
+ *
+ * body is sent as JSON, except a Blob/File, which is sent as-is with its
+ * own type (used to upload PDFs).
  */
 export async function api(method, path, body) {
   const user = auth.currentUser;
   if (!user) throw new ApiError("Please sign in again.", { status: 401 });
 
   const headers = { Authorization: `Bearer ${await user.getIdToken()}` };
-  if (body) headers["Content-Type"] = "application/json";
+  const raw = body instanceof Blob;
+  if (body) {
+    headers["Content-Type"] = raw
+      ? body.type || "application/octet-stream"
+      : "application/json";
+  }
 
   let response;
   try {
     response = await fetch(`/api${path}`, {
       method,
       headers,
-      body: body ? JSON.stringify(body) : undefined,
+      body: raw ? body : body ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new ApiError("Couldn't reach Gather. Check your connection.", {

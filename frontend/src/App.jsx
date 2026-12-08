@@ -242,9 +242,16 @@ function Workspace({ user }) {
   }
 
   function handleWebsiteImported(result) {
-    const page = result.source.courseName || result.source.title || "that page";
+    const { url, file } = result.source;
+    const page =
+      result.source.courseName || result.source.title || file?.name || "that page";
+    // Replace what was waiting from this page or file with the new list.
+    const sameSource = (item) =>
+      file
+        ? item.extraction?.fileSha256 === file.sha256
+        : url && item.sourceUrl === url;
     setImports((current) => [
-      ...current.filter((item) => item.sourceUrl !== result.source.url),
+      ...current.filter((item) => !sameSource(item)),
       ...result.assignments,
     ]);
     setReviewCourse(null);

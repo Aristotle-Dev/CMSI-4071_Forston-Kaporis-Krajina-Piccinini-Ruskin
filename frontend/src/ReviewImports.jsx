@@ -3,7 +3,10 @@ import { formatDateTime, groupByCategory, hostOf } from "./assignments";
 // AI suggestions below this confidence get a "Check this" label.
 const LOW_CONFIDENCE = 0.6;
 
-/** Where a website import came from and what the AI read, for review. */
+/**
+ * Where a website or PDF import came from and what the AI read, for
+ * review. Uploaded PDFs have no address to link to.
+ */
 function WebsiteDetails({ item }) {
   const extraction = item.extraction || {};
   const lowConfidence =
@@ -12,9 +15,13 @@ function WebsiteDetails({ item }) {
     <>
       <p>
         From{" "}
-        <a href={item.sourceUrl} target="_blank" rel="noopener noreferrer">
-          {extraction.pageTitle || hostOf(item.sourceUrl)}
-        </a>
+        {item.sourceUrl ? (
+          <a href={item.sourceUrl} target="_blank" rel="noopener noreferrer">
+            {extraction.pageTitle || hostOf(item.sourceUrl)}
+          </a>
+        ) : (
+          <strong>{extraction.fileName || extraction.pageTitle || "a PDF"}</strong>
+        )}
         {" · suggested by AI"}
         {lowConfidence && <span className="changed-label">Check this</span>}
       </p>
@@ -56,7 +63,9 @@ function ReviewItem({ item, showCourse, disabled, onReview }) {
         {showCourse && (item.courseName || item.courseId) && (
           <p>{item.courseName || item.courseId}</p>
         )}
-        {item.source === "website" && <WebsiteDetails item={item} />}
+        {(item.source === "website" || item.source === "pdf") && (
+          <WebsiteDetails item={item} />
+        )}
 
         {isChange ? (
           <>
