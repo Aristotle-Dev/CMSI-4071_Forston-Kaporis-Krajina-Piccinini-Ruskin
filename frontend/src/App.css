@@ -799,8 +799,25 @@ body {
   outline-offset: 2px;
 }
 
+.website-form .field-help {
+  margin: -2px 0 4px;
+  max-width: 480px;
+  font-size: 12px;
+  color: #5d6275;
+}
+
 .website-form .add-button {
   margin-top: 6px;
+}
+
+.website-form .section-description {
+  max-width: 480px;
+}
+
+.website-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .website-form .add-button:disabled {

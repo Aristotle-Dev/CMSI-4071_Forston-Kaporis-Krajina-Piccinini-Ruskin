@@ -30,6 +30,10 @@ const DEFAULT_DUE_TIME = "23:59";
 const MAX_PAST_DAYS = 400;
 const MAX_FUTURE_DAYS = 730;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const WEEKDAYS = Object.freeze(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+const MAX_WEEK = 30;
+// A week item with no day given is due on this day of its week (Friday).
+const DEFAULT_WEEKDAY = "Fri";
 
 // Gemini's OpenAPI-subset schema for structured output.
 const RESPONSE_SCHEMA = Object.freeze({
@@ -45,12 +49,15 @@ const RESPONSE_SCHEMA = Object.freeze({
           type: {type: "STRING", enum: [...ASSIGNMENT_TYPES]},
           dueDate: {type: "STRING", nullable: true, description: "YYYY-MM-DD"},
           dueTime: {type: "STRING", nullable: true, description: "HH:MM, 24-hour"},
+          dueWeek: {type: "INTEGER", nullable: true, description: "Week of the term the item is due in"},
+          dueWeekday: {type: "STRING", nullable: true, enum: [...WEEKDAYS]},
           description: {type: "STRING", nullable: true},
           sourceText: {type: "STRING"},
           confidence: {type: "NUMBER"},
         },
-        required: ["title", "type", "dueDate", "dueTime", "sourceText", "confidence"],
-        propertyOrdering: ["title", "type", "dueDate", "dueTime", "description", "sourceText", "confidence"],
+        required: ["title", "type", "dueDate", "dueTime", "dueWeek", "dueWeekday", "sourceText", "confidence"],
+        propertyOrdering: ["title", "type", "dueDate", "dueTime", "dueWeek", "dueWeekday",
+          "description", "sourceText", "confidence"],
       },
     },
     missingInfo: {type: "STRING", nullable: true},
@@ -73,6 +80,9 @@ Rules:
 - type: one of ${ASSIGNMENT_TYPES.join(", ")}.
 - dueDate: YYYY-MM-DD, or null if the pages give no date for the item. If the year is missing, infer it from the pages (term name, other dates) and today's date.
 - If an item is due in a numbered week of the term (e.g. "Week 05") and a page gives the dates of that week, use the last date of that week. Without the week's dates, dueDate is null.
+- dueWeek: if the pages tie the item to a numbered week of the term (e.g. "Week 05", "W5", or a row of a weekly schedule numbered 5), that number; otherwise null. Fill it in even when dueDate is set.
+- dueWeekday: if the pages also name the day of that week (e.g. "Week 5, Friday"), that day as ${WEEKDAYS.join("/")}; otherwise null.
+- Never work out a date by counting weeks from a term start date yourself; report dueWeek and Gather does that.
 - dueTime: 24-hour HH:MM exactly as stated on the page, or null if no time is stated. Do not convert time zones.
 - If an item has a date range, use the end date.
 - Skip lecture topics, office hours, holidays, and ordinary class meetings unless they are an exam, quiz, or presentation.
@@ -84,7 +94,7 @@ Rules:
 If nothing qualifies, return an empty assignments list.
 
 Reading more pages:
-- missingInfo: if due dates can't be worked out from the pages you have (for example, they are given as week numbers and no page gives the term's dates, or the main page says the schedule is elsewhere), say what is missing in one short sentence. Otherwise null.
+- missingInfo: if due dates can't be worked out from the pages you have (for example, they are given as week numbers and no page gives the term's dates, or the main page says the schedule is elsewhere), say what is missing in one short sentence. Otherwise null. If the request gives the term start date, week numbers are not missing information.
 - followLinks: only when missingInfo is set and the request includes a <links> list: up to 2 numbers from that list, for the pages most likely to have what is missing (such as the course home page or schedule). Otherwise [].`;
 
 /**
@@ -117,10 +127,14 @@ function fenced(text) {
  * @param {Array<{n: number, text: string, url: string}>} [args.links]
  *   Pages that may be requested with followLinks; empty means none.
  * @param {string} args.today YYYY-MM-DD.
+ * @param {string|null} [args.termStart] YYYY-MM-DD, entered by the user.
  * @return {string}
  */
-function buildUserPrompt({pages, links = [], today}) {
+function buildUserPrompt({pages, links = [], today, termStart = null}) {
   const lines = [`Today's date: ${today}`];
+  if (termStart) {
+    lines.push(`Term start date (from the student): ${termStart}. Week 1 is the week containing it.`);
+  }
   pages.forEach((page, i) => {
     lines.push(
         "",
@@ -259,15 +273,42 @@ function todayIn(timeZone, now = new Date()) {
 }
 
 /**
+ * Parses a YYYY-MM-DD string into [year, month, day], or null if it isn't
+ * a real date (e.g. 2026-02-31).
+ */
+function parseDateOnly(value) {
+  const d = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!d) return null;
+  const [year, month, day] = [Number(d[1]), Number(d[2]), Number(d[3])];
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  return [year, month, day];
+}
+
+/**
+ * The date (YYYY-MM-DD) of `weekday` in week `week` of a term that starts
+ * on `termStart`. Weeks run Monday to Sunday; week 1 is the one containing
+ * the start date. With no weekday, DEFAULT_WEEKDAY is used.
+ *
+ * @return {string|null} null if any input is invalid.
+ */
+function weekToDate(termStart, week, weekday) {
+  const start = parseDateOnly(termStart);
+  if (!start || !Number.isSafeInteger(week) || week < 1 || week > MAX_WEEK) return null;
+  const dayIndex = WEEKDAYS.indexOf(WEEKDAYS.includes(weekday) ? weekday : DEFAULT_WEEKDAY);
+  const startMs = Date.UTC(start[0], start[1] - 1, start[2]);
+  // getUTCDay(): 0 = Sunday; shift so 0 = Monday.
+  const monday = startMs - ((new Date(startMs).getUTCDay() + 6) % 7) * DAY_MS;
+  return new Date(monday + ((week - 1) * 7 + dayIndex) * DAY_MS).toISOString().slice(0, 10);
+}
+
+/**
  * Parses the model's date/time strings into a UTC Date, or null.
  */
 function parseDue(dueDate, dueTime, timeZone, now) {
-  const d = typeof dueDate === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(dueDate.trim());
-  if (!d) return null;
-  const [year, month, day] = [Number(d[1]), Number(d[2]), Number(d[3])];
-  // Reject impossible dates like 2026-02-31.
-  const check = new Date(Date.UTC(year, month - 1, day));
-  if (check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  const date = parseDateOnly(dueDate);
+  if (!date) return null;
+  const [year, month, day] = date;
 
   const t = typeof dueTime === "string" && /^([01]\d|2[0-3]):([0-5]\d)$/.exec(dueTime.trim());
   const [hour, minute] = (t ? [t[1], t[2]] : DEFAULT_DUE_TIME.split(":")).map(Number);
@@ -287,16 +328,22 @@ function cleanString(value, max) {
 /**
  * Parses and validates the model's JSON answer.
  *
+ * Items the pages give only a week number for get a date from termStart
+ * (see weekToDate) and dueFromWeek set; a date stated on the pages wins.
+ * dueWeek is the week the pages tie the item to (valid or null), whether
+ * or not it was used.
+ *
  * @param {string} rawText JSON text from callGemini().
- * @param {{timeZone: string, now?: Date}} options
+ * @param {{timeZone: string, termStart?: string|null, now?: Date}} options
  * @return {{courseName: string|null, assignments: Array<{title: string,
  *   type: string, dueAt: Date|null, dueTimeStated: boolean,
+ *   dueFromWeek: number|null, dueWeek: number|null,
  *   description: string|null, evidence: string|null,
  *   confidence: number|null}>, dropped: number, missingInfo: string|null,
  *   followLinks: number[]}} followLinks are link numbers the model asked
  *   to read; the caller checks them against the list it sent.
  */
-function parseLlmResponse(rawText, {timeZone, now = new Date()}) {
+function parseLlmResponse(rawText, {timeZone, termStart = null, now = new Date()}) {
   let data;
   try {
     // Structured output is plain JSON, but tolerate a Markdown fence.
@@ -317,7 +364,16 @@ function parseLlmResponse(rawText, {timeZone, now = new Date()}) {
       dropped++;
       continue;
     }
-    const dueAt = parseDue(item.dueDate, item.dueTime, timeZone, now);
+    let dueAt = parseDue(item.dueDate, item.dueTime, timeZone, now);
+    const dueWeek = Number.isSafeInteger(item.dueWeek) && item.dueWeek >= 1 && item.dueWeek <= MAX_WEEK ?
+      item.dueWeek : null;
+    let dueFromWeek = null;
+    if (!dueAt && termStart) {
+      const weekDate = weekToDate(termStart, item.dueWeek, item.dueWeekday);
+      dueAt = weekDate && parseDue(weekDate, item.dueTime, timeZone, now);
+      if (dueAt) dueFromWeek = item.dueWeek;
+      else dueAt = null;
+    }
     const key = `${title.toLowerCase()}|${dueAt ? dueAt.getTime() : ""}`;
     if (seen.has(key)) {
       dropped++;
@@ -332,6 +388,8 @@ function parseLlmResponse(rawText, {timeZone, now = new Date()}) {
       dueAt,
       dueTimeStated: dueAt !== null && typeof item.dueTime === "string" &&
         /^([01]\d|2[0-3]):[0-5]\d$/.test(item.dueTime.trim()),
+      dueFromWeek,
+      dueWeek,
       description: cleanString(item.description, MAX_DESCRIPTION),
       evidence: cleanString(item.sourceText, MAX_EVIDENCE),
       confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : null,
@@ -359,8 +417,10 @@ module.exports = {
   callGemini,
   parseLlmResponse,
   isValidTimeZone,
+  parseDateOnly,
   todayIn,
   // exported for tests
+  weekToDate,
   zonedTimeToUtc,
   RESPONSE_SCHEMA,
   SYSTEM_PROMPT,

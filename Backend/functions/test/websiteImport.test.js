@@ -10,8 +10,9 @@ const {
   isValidTimeZone,
   todayIn,
   zonedTimeToUtc,
+  weekToDate,
 } = require("../src/ingestion/llmExtraction");
-const {toImportItems, findAssignments} = require("../src/helpers/websiteImport");
+const {toImportItems, findAssignments, missingDetails} = require("../src/helpers/websiteImport");
 const {candidateLinks, parentFolders} = require("../src/ingestion/linkCandidates");
 
 const url = "https://course.example/syllabus";
@@ -170,6 +171,79 @@ test("parses missingInfo and keeps only positive, unique followLinks", () => {
   assert.deepEqual(old.followLinks, []);
 });
 
+test("weekToDate counts Monday-to-Sunday weeks from the week of the term start", () => {
+  // 2026-08-26 is a Wednesday; week 1 runs Mon Aug 24 – Sun Aug 30.
+  assert.equal(weekToDate("2026-08-26", 1, "Mon"), "2026-08-24");
+  assert.equal(weekToDate("2026-08-26", 1, null), "2026-08-28"); // Friday by default
+  assert.equal(weekToDate("2026-08-26", 5, "Wed"), "2026-09-23");
+  assert.equal(weekToDate("2026-08-26", 5, "Sun"), "2026-09-27");
+  // A Sunday start belongs to the week that began the Monday before.
+  assert.equal(weekToDate("2026-08-30", 2, "Mon"), "2026-08-31");
+  assert.equal(weekToDate("2026-08-26", 0, null), null);
+  assert.equal(weekToDate("2026-08-26", 2.5, null), null);
+  assert.equal(weekToDate("2026-02-31", 2, null), null);
+});
+
+test("week-only items get a date from the term start; page dates win", () => {
+  const raw = JSON.stringify({assignments: [
+    {title: "Proposal", type: "project", dueDate: null, dueTime: null, dueWeek: 2, dueWeekday: null,
+      sourceText: "Proposal | Week 02", confidence: 0.8},
+    {title: "Quiz 1", type: "quiz", dueDate: null, dueTime: "10:00", dueWeek: 3, dueWeekday: "Tue",
+      sourceText: "Week 3 Tue: Quiz 1", confidence: 0.8},
+    {title: "Midterm", type: "exam", dueDate: "2026-10-14", dueTime: null, dueWeek: 8, dueWeekday: null,
+      sourceText: "Week 8 | Oct 14 midterm", confidence: 0.9},
+  ]});
+  const septNow = new Date("2026-09-01T12:00:00Z");
+  const {assignments} = parseLlmResponse(raw, {timeZone: tz, termStart: "2026-08-26", now: septNow});
+  // Friday of week 2, 11:59 PM Pacific (PDT, UTC-7).
+  assert.equal(assignments[0].dueAt.toISOString(), "2026-09-05T06:59:00.000Z");
+  assert.equal(assignments[0].dueFromWeek, 2);
+  assert.equal(assignments[1].dueAt.toISOString(), "2026-09-08T17:00:00.000Z");
+  assert.equal(assignments[1].dueTimeStated, true);
+  assert.equal(assignments[2].dueAt.toISOString(), "2026-10-15T06:59:00.000Z");
+  assert.equal(assignments[2].dueFromWeek, null);
+
+  // Without a term start, week-only items stay undated.
+  const plain = parseLlmResponse(raw, {timeZone: tz, now: septNow});
+  assert.equal(plain.assignments[0].dueAt, null);
+  assert.equal(plain.assignments[0].dueFromWeek, null);
+  // The week is still reported, so Gather knows to ask for the term start.
+  assert.equal(plain.assignments[0].dueWeek, 2);
+  assert.equal(plain.assignments[2].dueWeek, 8);
+});
+
+test("week numbers outside 1..30 are ignored", () => {
+  const item = (dueWeek) => ({title: `W${dueWeek}`, type: "other", dueDate: null, dueTime: null, dueWeek,
+    dueWeekday: null, sourceText: "x", confidence: 0.5});
+  const {assignments} = parseLlmResponse(JSON.stringify({assignments: [item(0), item(31), item(2.5), item(30)]}),
+      {timeZone: tz, now});
+  assert.deepEqual(assignments.map((a) => a.dueWeek), [null, null, null, 30]);
+});
+
+test("missingDetails asks only for what neither the user nor the pages gave", () => {
+  const dated = {dueAt: new Date(), dueWeek: 3};
+  const weekOnly = {dueAt: null, dueWeek: 3};
+  const undated = {dueAt: null, dueWeek: null};
+  const parsed = (courseName, ...assignments) => ({courseName, assignments});
+  const none = {courseName: null, termStart: null};
+
+  assert.deepEqual(missingDetails(parsed("CMSI 4071", dated, undated), none),
+      {courseName: false, termStart: false});
+  assert.deepEqual(missingDetails(parsed(null, dated, weekOnly), none),
+      {courseName: true, termStart: true});
+  assert.deepEqual(missingDetails(parsed(null, weekOnly), {courseName: "CMSI 4071", termStart: "2026-08-26"}),
+      {courseName: false, termStart: false});
+  // Nothing found: nothing to ask.
+  assert.deepEqual(missingDetails(parsed(null), none), {courseName: false, termStart: false});
+});
+
+test("user prompt states the term start date when given", () => {
+  const pages = [{url, title: "Syllabus", text: "HW1 due Week 2"}];
+  assert.match(buildUserPrompt({pages, today: "2026-09-01", termStart: "2026-08-26"}),
+      /Term start date \(from the student\): 2026-08-26\. Week 1 is the week containing it\./);
+  assert.doesNotMatch(buildUserPrompt({pages, today: "2026-09-01"}), /Term start/);
+});
+
 // ---------------------------------------------------------------------------
 // Link candidates
 // ---------------------------------------------------------------------------
@@ -282,6 +356,14 @@ test("findAssignments keeps the first answer when linked pages can't be used", a
   assert.equal(result.parsed.assignments[0].dueAt, null);
   assert.deepEqual(result.extraPages, []);
   assert.match(result.warnings[0], /couldn't read the linked pages/);
+});
+
+test("findAssignments passes the term start to the prompt and the parser", async () => {
+  const {llm, prompts} = fakeLlm({assignments: [{...proposal(null), dueWeek: 2, dueWeekday: null}]});
+  const result = await findAssignments(overview, {timeZone: tz, termStart: "2026-08-26", apiKey: "k", llm,
+    fetchPage: async () => assert.fail("should not fetch")});
+  assert.match(prompts[0], /Term start date \(from the student\): 2026-08-26/);
+  assert.equal(result.parsed.assignments[0].dueAt.toISOString(), "2026-09-05T06:59:00.000Z");
 });
 
 // ---------------------------------------------------------------------------

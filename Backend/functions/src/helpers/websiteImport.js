@@ -13,6 +13,13 @@
  * MAX_EXTRA_PAGES of them by number; Gemini then gets one more call with
  * the main page plus those pages. Never more than two calls per import.
  *
+ * If the pages don't say which course they are for, or date items only by
+ * week number without the term's dates, the import stops before saving:
+ * the LLM's answer is kept as a draft (users/{uid}/websiteImportDrafts)
+ * and the user is asked for just what is missing. finishWebsiteImport()
+ * then re-reads that answer with their details and saves the items; it
+ * makes no LLM call and doesn't count against the daily limit.
+ *
  * Nothing becomes final here. Items go into the same review queue as
  * Brightspace imports; the user approves (keeps) or rejects each one with
  * POST /assignments/review/approve|reject.
@@ -42,6 +49,8 @@ const {saveImportedAssignments, getPendingReview} = require("./assignmentReview"
 const DAILY_IMPORT_LIMIT = 25;
 // Pages the LLM may ask to read after the main page, in one extra round.
 const MAX_EXTRA_PAGES = 2;
+// How long a draft waiting for the user's details can be finished.
+const DRAFT_TTL_MS = 60 * 60 * 1000;
 
 /**
  * Error whose message is safe to show to the user.
@@ -113,6 +122,8 @@ function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
         evidence: a.evidence,
         description: a.description,
         dueTimeStated: a.dueTimeStated,
+        // Week number the date was worked out from (term start date), or null.
+        dueFromWeek: a.dueFromWeek ?? null,
       },
     };
   });
@@ -121,9 +132,9 @@ function toImportItems(assignments, {sourceUrl, pageTitle, courseName}) {
 /**
  * One LLM call over `pages` (main page first).
  *
- * @return {Promise<{parsed: Object, truncated: boolean}>}
+ * @return {Promise<{raw: string, parsed: Object, truncated: boolean}>}
  */
-async function askLlm({pages, links, timeZone, apiKey, model, llm}) {
+async function askLlm({pages, links, timeZone, termStart, apiKey, model, llm}) {
   let truncated = false;
   const promptPages = pages.map((page) => {
     const result = toPageText(page);
@@ -133,9 +144,9 @@ async function askLlm({pages, links, timeZone, apiKey, model, llm}) {
   const raw = await llm({
     apiKey,
     model,
-    userPrompt: buildUserPrompt({pages: promptPages, links, today: todayIn(timeZone)}),
+    userPrompt: buildUserPrompt({pages: promptPages, links, today: todayIn(timeZone), termStart}),
   });
-  return {parsed: parseLlmResponse(raw, {timeZone}), truncated};
+  return {raw, parsed: parseLlmResponse(raw, {timeZone, termStart}), truncated};
 }
 
 /**
@@ -170,19 +181,20 @@ async function readRequestedPages(page, links, numbers, fetchPage) {
  * @param {Object} page From extractWebsite().
  * @param {Object} args
  * @param {string} args.timeZone
+ * @param {string|null} [args.termStart] YYYY-MM-DD; turns week numbers into dates.
  * @param {string} args.apiKey
  * @param {string} [args.model]
  * @param {Function} [args.fetchPage] Injectable for offline tests only.
  * @param {Function} [args.llm] Injectable for offline tests only.
- * @return {Promise<{parsed: Object, extraPages: Array<Object>,
- *   warnings: string[]}>}
+ * @return {Promise<{raw: string, parsed: Object, extraPages: Array<Object>,
+ *   warnings: string[]}>} raw is the LLM answer `parsed` came from.
  */
 async function findAssignments(page, {
-  timeZone, apiKey, model = DEFAULT_MODEL, fetchPage = extractWebsite, llm = callGemini,
+  timeZone, termStart = null, apiKey, model = DEFAULT_MODEL, fetchPage = extractWebsite, llm = callGemini,
 }) {
   const links = candidateLinks(page);
-  const first = await askLlm({pages: [page], links, timeZone, apiKey, model, llm});
-  let {parsed, truncated} = first;
+  const first = await askLlm({pages: [page], links, timeZone, termStart, apiKey, model, llm});
+  let {raw, parsed, truncated} = first;
   let extraPages = [];
   const warnings = [];
 
@@ -192,8 +204,10 @@ async function findAssignments(page, {
       warnings.push("Gather couldn't open the linked pages it needed, so some dates may be missing.");
     } else {
       try {
-        const second = await askLlm({pages: [page, ...pages], links: [], timeZone, apiKey, model, llm});
-        ({parsed} = second);
+        const second = await askLlm({
+          pages: [page, ...pages], links: [], timeZone, termStart, apiKey, model, llm,
+        });
+        ({raw, parsed} = second);
         truncated = truncated || second.truncated;
         extraPages = pages;
       } catch (error) {
@@ -205,7 +219,69 @@ async function findAssignments(page, {
   }
   if (parsed.missingInfo) console.info("Website import missing info", {missingInfo: parsed.missingInfo});
   if (truncated) warnings.unshift("The page was very long, so only the first part was read.");
-  return {parsed, extraPages, warnings};
+  return {raw, parsed, extraPages, warnings};
+}
+
+/**
+ * What the user needs to be asked for: the course name if neither they nor
+ * the pages gave one, and the term start date if some items are dated only
+ * by week number. Nothing is asked when no items were found.
+ *
+ * @param {Object} parsed From parseLlmResponse().
+ * @param {{courseName: string|null, termStart: string|null}} given
+ * @return {{courseName: boolean, termStart: boolean}}
+ */
+function missingDetails(parsed, {courseName, termStart}) {
+  const found = parsed.assignments.length > 0;
+  return {
+    courseName: found && !courseName && !parsed.courseName,
+    termStart: found && !termStart && parsed.assignments.some((a) => !a.dueAt && a.dueWeek !== null),
+  };
+}
+
+function draftsCollection(uid) {
+  return db.collection("users").doc(uid).collection("websiteImportDrafts");
+}
+
+/**
+ * Saves the items of an LLM answer for review and builds the response.
+ *
+ * @param {string} uid
+ * @param {Object} draft {url, pageTitle, pagesRead, warnings}
+ * @param {Object} parsed From parseLlmResponse().
+ * @param {{courseName: string|null, termStart: string|null}} details
+ * @return {Promise<Object>}
+ */
+async function saveImport(uid, draft, parsed, {courseName, termStart}) {
+  const sourceUrl = draft.url;
+  const course = courseName || parsed.courseName;
+  const items = toImportItems(parsed.assignments, {sourceUrl, pageTitle: draft.pageTitle, courseName: course});
+  const counts = await saveImportedAssignments(uid, items);
+
+  const warnings = [...draft.warnings];
+  if (!termStart && parsed.assignments.some((a) => !a.dueAt && a.dueWeek !== null)) {
+    warnings.push("Items listed only by week number have no due date, since no term start date was given.");
+  } else if (items.some((i) => !i.dueAt)) {
+    warnings.push("Some items have no due date on the page.");
+  }
+
+  const pending = (await getPendingReview(uid)).filter((a) => a.sourceUrl === sourceUrl);
+  console.info("Website import", {uid, host: new URL(sourceUrl).host, found: items.length,
+    dropped: parsed.dropped, extraPages: draft.pagesRead.length, ...counts});
+
+  return {
+    source: {
+      url: sourceUrl,
+      title: draft.pageTitle,
+      courseName: course,
+      // Linked pages that were also read to fill in dates.
+      pagesRead: draft.pagesRead,
+    },
+    found: items.length,
+    counts,
+    warnings,
+    assignments: pending,
+  };
 }
 
 /**
@@ -216,10 +292,14 @@ async function findAssignments(page, {
  * @param {string} args.url Page to import.
  * @param {string|null} args.courseName Optional; overrides the page's.
  * @param {string} args.timeZone IANA zone for dates on the page.
+ * @param {string|null} [args.termStart] YYYY-MM-DD the term starts, from
+ *   the user; used for items the page dates only by week number.
  * @param {string} args.apiKey Gemini API key.
- * @return {Promise<Object>} Summary plus the items now awaiting review.
+ * @return {Promise<Object>} Summary plus the items now awaiting review; or,
+ *   if details are missing (see missingDetails), {needsDetails, draftId,
+ *   source} and nothing saved yet: pass draftId to finishWebsiteImport().
  */
-async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, apiKey}) {
+async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, termStart = null, apiKey}) {
   await reserveDailyImport(uid);
 
   let page;
@@ -235,41 +315,67 @@ async function importAssignmentsFromWebsite(uid, {url, courseName, timeZone, api
         "No readable text was found on that page. It may need a sign-in or JavaScript to load.", 422);
   }
 
-  const {parsed, extraPages, warnings} = await findAssignments(page, {
-    timeZone, apiKey, model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
+  const {raw, parsed, extraPages, warnings} = await findAssignments(page, {
+    timeZone, termStart, apiKey, model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
   });
 
-  const sourceUrl = page.requestedUrl;
-  const items = toImportItems(parsed.assignments, {
-    sourceUrl,
-    pageTitle: page.title,
-    courseName: courseName || parsed.courseName,
-  });
-  const counts = await saveImportedAssignments(uid, items);
-
-  if (items.some((i) => !i.dueAt)) warnings.push("Some items have no due date on the page.");
-
-  const pending = (await getPendingReview(uid)).filter((a) => a.sourceUrl === sourceUrl);
-  console.info("Website import", {uid, host: new URL(sourceUrl).host, found: items.length,
-    dropped: parsed.dropped, extraPages: extraPages.length, ...counts});
-
-  return {
-    source: {
-      url: sourceUrl,
-      title: page.title || null,
-      courseName: courseName || parsed.courseName,
-      // Linked pages that were also read to fill in dates.
-      pagesRead: extraPages.map((p) => ({url: p.sourceUrl, title: p.title || null})),
-    },
-    found: items.length,
-    counts,
+  const draft = {
+    url: page.requestedUrl,
+    pageTitle: page.title || null,
+    pagesRead: extraPages.map((p) => ({url: p.sourceUrl, title: p.title || null})),
     warnings,
-    assignments: pending,
   };
+  const needs = missingDetails(parsed, {courseName, termStart});
+  if (!needs.courseName && !needs.termStart) {
+    return saveImport(uid, draft, parsed, {courseName, termStart});
+  }
+
+  // One draft per page, so importing it again replaces the old one.
+  const draftId = hashId(draft.url);
+  await draftsCollection(uid).doc(draftId).set({
+    ...draft, raw, timeZone, courseName: courseName || null, termStart: termStart || null,
+    createdAtMs: Date.now(),
+  });
+  return {
+    needsDetails: needs,
+    draftId,
+    source: {url: draft.url, title: draft.pageTitle, courseName: courseName || parsed.courseName,
+      pagesRead: draft.pagesRead},
+  };
+}
+
+/**
+ * Saves the items of a draft from importAssignmentsFromWebsite() with the
+ * details the user gave (either may be null if they skipped it).
+ *
+ * @param {string} uid Firebase user ID.
+ * @param {Object} args
+ * @param {string} args.draftId From the import's response.
+ * @param {string|null} args.courseName
+ * @param {string|null} args.termStart YYYY-MM-DD.
+ * @return {Promise<Object>} Same shape as a completed import.
+ */
+async function finishWebsiteImport(uid, {draftId, courseName, termStart}) {
+  const ref = draftsCollection(uid).doc(draftId);
+  const snap = await ref.get();
+  if (!snap.exists || Date.now() - snap.data().createdAtMs > DRAFT_TTL_MS) {
+    if (snap.exists) await ref.delete();
+    throw new WebsiteImportError("This import has expired. Please import the page again.", 410);
+  }
+  const draft = snap.data();
+  const details = {
+    courseName: courseName || draft.courseName || null,
+    termStart: termStart || draft.termStart || null,
+  };
+  const parsed = parseLlmResponse(draft.raw, {timeZone: draft.timeZone, termStart: details.termStart});
+  const result = await saveImport(uid, draft, parsed, details);
+  await ref.delete();
+  return result;
 }
 
 module.exports = {
   importAssignmentsFromWebsite,
+  finishWebsiteImport,
   WebsiteImportError,
   LlmError,
   DAILY_IMPORT_LIMIT,
@@ -277,4 +383,5 @@ module.exports = {
   // exported for tests
   toImportItems,
   findAssignments,
+  missingDetails,
 };

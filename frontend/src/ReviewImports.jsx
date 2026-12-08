@@ -21,6 +21,12 @@ function WebsiteDetails({ item }) {
       {extraction.evidence && (
         <p className="evidence">“{extraction.evidence}”</p>
       )}
+      {item.dueAt && extraction.dueFromWeek && (
+        <p>
+          Date worked out from Week {extraction.dueFromWeek} and your term
+          start date.
+        </p>
+      )}
       {item.dueAt && extraction.dueTimeStated === false && (
         <p>No time on the page, so 11:59 PM is assumed.</p>
       )}
