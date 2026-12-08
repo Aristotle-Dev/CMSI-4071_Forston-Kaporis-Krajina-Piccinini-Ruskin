@@ -1,8 +1,12 @@
 // Review groups, in display order. Types come from the backend's
-// ENTITY_TYPE_MAP; anything else goes under "Other".
+// ENTITY_TYPE_MAP (Brightspace) and ASSIGNMENT_TYPES (website imports);
+// anything else goes under "Other".
 const CATEGORIES = [
   { type: "assignment", label: "Assignments" },
   { type: "quiz", label: "Quizzes" },
+  { type: "exam", label: "Exams" },
+  { type: "project", label: "Projects" },
+  { type: "reading", label: "Readings" },
   { type: "discussion", label: "Discussion Posts" },
   { type: "survey", label: "Surveys" },
 ];
@@ -10,7 +14,17 @@ const CATEGORIES = [
 const SOURCE_LABELS = {
   brightspace: "Brightspace",
   manual: "Manually Added",
+  website: "Course Website",
 };
+
+/** Hostname of a URL, for showing where an import came from. */
+export function hostOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}
 
 /** Groups assignments by category, leaving out empty groups. */
 export function groupByCategory(items) {

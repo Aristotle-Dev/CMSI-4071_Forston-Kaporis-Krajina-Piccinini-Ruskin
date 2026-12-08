@@ -18,7 +18,7 @@ const {
 // can't set them through create or patch, so nothing skips review.
 const REVIEW_MANAGED_FIELDS = [
   "reviewStatus", "reviewReason", "pendingChanges", "brightspaceSnapshot",
-  "reviewedAt", "lastSyncedAt", "brightspace",
+  "reviewedAt", "lastSyncedAt", "brightspace", "extraction",
 ];
 
 // Max assignments per bulk approve/reject request.

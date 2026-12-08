@@ -767,3 +767,53 @@ body {
   background-color: pink !important;
 }
 
+/* Website imports */
+.website-source {
+  margin-top: 8px;
+}
+
+.website-form {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin: 4px 0 16px;
+}
+
+.website-form label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #242c43;
+}
+
+.website-form input {
+  width: min(100%, 480px);
+  min-height: 42px;
+  padding: 10px 12px;
+  border: 1px solid #d5d3e4;
+  border-radius: 10px;
+  font: inherit;
+}
+
+.website-form input:focus-visible {
+  outline: 2px solid #6654cc;
+  outline-offset: 2px;
+}
+
+.website-form .add-button {
+  margin-top: 6px;
+}
+
+.website-form .add-button:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.review-card .evidence {
+  margin: 4px 0 0;
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.review-card a {
+  color: #5946bb;
+}

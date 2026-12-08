@@ -1,4 +1,32 @@
-import { formatDateTime, groupByCategory } from "./assignments";
+import { formatDateTime, groupByCategory, hostOf } from "./assignments";
+
+// AI suggestions below this confidence get a "Check this" label.
+const LOW_CONFIDENCE = 0.6;
+
+/** Where a website import came from and what the AI read, for review. */
+function WebsiteDetails({ item }) {
+  const extraction = item.extraction || {};
+  const lowConfidence =
+    typeof item.confidence === "number" && item.confidence < LOW_CONFIDENCE;
+  return (
+    <>
+      <p>
+        From{" "}
+        <a href={item.sourceUrl} target="_blank" rel="noopener noreferrer">
+          {extraction.pageTitle || hostOf(item.sourceUrl)}
+        </a>
+        {" · suggested by AI"}
+        {lowConfidence && <span className="changed-label">Check this</span>}
+      </p>
+      {extraction.evidence && (
+        <p className="evidence">“{extraction.evidence}”</p>
+      )}
+      {item.dueAt && extraction.dueTimeStated === false && (
+        <p>No time on the page, so 11:59 PM is assumed.</p>
+      )}
+    </>
+  );
+}
 
 function emptyMessage(course) {
   if (!course) return "All caught up! No assignments awaiting review.";
@@ -19,7 +47,10 @@ function ReviewItem({ item, showCourse, disabled, onReview }) {
           {item.title}
           {isChange && <span className="changed-label">Updated</span>}
         </h3>
-        {showCourse && <p>{item.courseName || item.courseId}</p>}
+        {showCourse && (item.courseName || item.courseId) && (
+          <p>{item.courseName || item.courseId}</p>
+        )}
+        {item.source === "website" && <WebsiteDetails item={item} />}
 
         {isChange ? (
           <>

@@ -1,5 +1,7 @@
 /**
- * Review workflow for imported (e.g. Brightspace) assignments.
+ * Review workflow for imported (Brightspace and website) assignments.
+ * Website imports (src/helpers/websiteImport.js) reuse the same fields;
+ * for them `brightspaceSnapshot` holds the last values read from the page.
  *
  * Imported items are saved to users/{uid}/assignments right away, but they
  * are not "final" until the user approves them. Each assignment carries:
@@ -192,6 +194,8 @@ async function saveImportedAssignments(uid, items) {
         brightspace: item.brightspace || null,
         lastSyncedAt: FieldValue.serverTimestamp(),
       };
+      // Website imports: what the LLM read on the page, shown during review.
+      if (item.extraction) metadata.extraction = item.extraction;
 
       if (!snap.exists) {
         batch.set(ref, {
@@ -200,7 +204,7 @@ async function saveImportedAssignments(uid, items) {
           type: item.type || "assignment",
           source: item.source || "brightspace",
           status: "pending",
-          confidence: null,
+          confidence: typeof item.confidence === "number" ? item.confidence : null,
           userId: uid,
           reviewStatus: REVIEW_STATUS.PENDING,
           reviewReason: "new",

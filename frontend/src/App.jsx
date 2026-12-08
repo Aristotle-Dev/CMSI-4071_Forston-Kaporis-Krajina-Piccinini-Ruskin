@@ -11,10 +11,8 @@ import BrightspaceSource from "./BrightspaceSource";
 import { auth } from "./firebase";
 import ReviewImports from "./ReviewImports";
 import SignIn from "./SignIn";
+import WebsiteSource from "./WebsiteSource";
 import "./App.css";
-
-// Placeholders for sources that aren't built yet.
-const otherSources = ["Professor Websites", "University Websites"];
 
 // The backend accepts at most this many IDs per approve/reject request.
 const MAX_REVIEW_BATCH = 100;
@@ -243,6 +241,34 @@ function Workspace({ user }) {
     );
   }
 
+  function handleWebsiteImported(result) {
+    const page = result.source.courseName || result.source.title || "that page";
+    setImports((current) => [
+      ...current.filter((item) => item.sourceUrl !== result.source.url),
+      ...result.assignments,
+    ]);
+    setReviewCourse(null);
+
+    if (result.found === 0) {
+      setNotice({ type: "error", text: `No assignments were found on ${page}.` });
+      return;
+    }
+    const waiting = result.assignments.length;
+    setNotice({
+      type: "success",
+      text: [
+        `Found ${result.found} items on ${page}.`,
+        waiting > 0
+          ? `${waiting} are waiting for your review.`
+          : "You've already reviewed all of them.",
+        ...result.warnings,
+      ].join(" "),
+    });
+    setActivePage((current) =>
+      current === "Sources" && waiting > 0 ? "Review Imports" : current
+    );
+  }
+
   function handleDisconnected() {
     setReviewCourse(null);
     setNotice(null);
@@ -461,8 +487,8 @@ function Workspace({ user }) {
           <section className="content-card">
             <h2>External Sources</h2>
             <p className="section-description">
-              Connect Brightspace to import your assignments. The other
-              sources are placeholders and can't be connected yet.
+              Connect Brightspace or paste a course web page to import your
+              assignments. You review everything before it's added.
             </p>
 
             <BrightspaceSource
@@ -470,15 +496,7 @@ function Workspace({ user }) {
               onDisconnected={handleDisconnected}
             />
 
-            {otherSources.map((name) => (
-              <div className="source-card" key={name}>
-                <div>
-                  <h3>{name}</h3>
-                  <p>Assignment and deadline information</p>
-                </div>
-                <span className="source-status">Not available yet</span>
-              </div>
-            ))}
+            <WebsiteSource onImported={handleWebsiteImported} />
           </section>
         )}
       </main>

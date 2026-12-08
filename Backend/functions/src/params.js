@@ -10,6 +10,7 @@
  *   firebase functions:secrets:set BRIGHTSPACE_CLIENT_ID
  *   firebase functions:secrets:set BRIGHTSPACE_SECRET
  *   firebase functions:secrets:set TOKEN_ENCRYPTION_KEY
+ *   firebase functions:secrets:set GEMINI_API_KEY
  *
  * For the local emulator, put values in functions/.secret.local
  * (gitignored) as KEY=value lines.
@@ -26,12 +27,17 @@ const brightspaceClientSecret = defineSecret("BRIGHTSPACE_SECRET");
 // have to reconnect).
 const tokenEncryptionKey = defineSecret("TOKEN_ENCRYPTION_KEY");
 
+// Google Gemini API key (free tier) used to extract assignments from
+// website text. Create one at https://aistudio.google.com/apikey.
+const geminiApiKey = defineSecret("GEMINI_API_KEY");
+
 // Every secret the `api` function needs.
-const apiSecrets = [brightspaceClientId, brightspaceClientSecret, tokenEncryptionKey];
+const apiSecrets = [brightspaceClientId, brightspaceClientSecret, tokenEncryptionKey, geminiApiKey];
 
 module.exports = {
   brightspaceClientId,
   brightspaceClientSecret,
   tokenEncryptionKey,
+  geminiApiKey,
   apiSecrets,
 };
