@@ -1,0 +1,189 @@
+
+Documentation Feedback ~ Deliverable #5
+Software Design Document ~ Detailed Design
+CMSI 4071 Fall 2026
+==========================================
+
+DETAILED CSC AND CSU DESCRIPTIONS:
+   Strengths
+      Preserves the six architectural CSCs.
+      Provides a clear CSC-to-CSU mapping table.
+      Correctly identifies JavaScript modules and React function components
+         as software units rather than traditional classes.
+      Maintains separation among authentication, ingestion, extraction,
+         review, and persistence.
+      Explains the decision to represent imported candidates as Assignment
+         records rather than separate entities.
+      Clearly distinguishes source data from student-approved data.
+   Suggestions
+      The CSC-to-CSU decomposition is incomplete for CSC-6. UserProfile
+         and Assignment are data structures, not the repository units
+         responsible for database access.
+      Add explicit Firestore repository CSUs.
+      Clarify whether WebsiteImportService belongs entirely to CSC-5 or
+         coordinates CSC-4 and CSC-5.
+      Include the missing PDF-specific software unit.
+      Distinguish implemented and planned CSUs consistently.
+      Resolve the architectural description of separate candidate records
+         versus the detailed design's unified Assignment model.
+
+DETAILED CLASS DESCRIPTIONS:
+   Strengths
+      Comprehensive descriptions of twelve software units.
+      Includes fields, methods, and responsibilities.
+      Good separation of data records and behavioral components.
+      Provides useful constants and validation limits.
+      Clearly identifies important transaction boundaries.
+      Strong treatment of imported-assignment lifecycle behavior.
+   Suggestions
+      Include complete method signatures and return types.
+      Define preconditions and postconditions.
+      Specify exceptions and error behavior consistently.
+      Include invariants for stateful components.
+      Some methods require more complete algorithms.
+      Add individual descriptions for important React components.
+
+DETAILED INTERFACE DESCRIPTIONS:
+   Strengths
+      Clear organization by interface category.
+      Includes endpoint names and HTTP methods.
+      Specifies major request and response structures.
+      Includes important error codes.
+      Distinguishes authenticated routes from the OAuth callback.
+      Supports bulk operations and partial-success responses.
+   Suggestions
+      Include complete JSON schemas.
+      Define required and optional fields consistently.
+      Specify maximum request sizes.
+      Include representative request and response examples.
+      Clarify timeout and retry policies.
+      Define consistent error-response formats.
+      Specify interface versioning.
+
+DETAILED DATA STRUCTURE DESCRIPTIONS:
+   Strengths
+      Strong overall data-model organization.
+      Clearly separates assignment, connection, import, and audit
+         structures.
+      Includes stable identifiers.
+      Defines important review-state values.
+      Supports source-change detection.
+      Includes data-retention considerations.
+   Suggestions
+      Add a consolidated data dictionary.
+      Define required and optional fields formally.
+      Include complete serialized examples.
+      Specify schema versioning.
+      Define validation invariants.
+      Clarify timestamp and time-zone conventions.
+
+DETAILED DESIGN DIAGRAMS:
+   Strengths
+      Excellent diagram variety.
+      Includes use-case, class, sequence, activity, and state views.
+      Diagrams support the detailed descriptions.
+      Covers major import and review workflows.
+      Clearly distinguishes later-phase functionality.
+   Suggestions
+      Include a detailed package diagram.
+      Correct figure numbering and missing references.
+      Ensure all diagrams are readable at normal page size.
+      Add failure-path sequence diagrams.
+      Include transaction boundaries in relevant sequences.
+      Cross-reference diagrams from class descriptions.
+
+DATABASE DESIGN AND DESCRIPTION:
+   Strengths
+      Strong NoSQL data organization.
+      Clear user-scoped ownership model.
+      Separates account data from global auditing.
+      Includes import drafts and usage counters.
+      Supports review and source synchronization.
+   Suggestions
+      Clarify schema migration and versioning.
+      Include storage-growth estimates.
+      Define backup and recovery procedures.
+      Resolve contradictory PDF-storage descriptions.
+      Clarify data-retention responsibilities.
+
+
+----------------------------------------------
+OVERALL ASSESSMENT:
+   Category                          Points
+   CSC/CSU Descriptions:                2 of  2
+   Class Descriptions:                  2 of  3
+   Interface Descriptions:            2.4 of  3
+   Data structure Descriptions:         1 of  1
+   Design diagrams:                     4 of  4
+   Database design/descriptions:        2 of  2
+                                     ===========
+   Subtotal                          13.4 of 15
+   ------------------------------------------------------
+   Total Percentage:  13.4/15 = 89% which is a B-plus
+
+OVERALL ASSESSMENT
+Overall Rating: Very Good Detailed SDD
+
+The detailed SDD is strong and demonstrates considerable improvement in
+software-unit decomposition, interface specifications, data modeling, and
+behavioral design. It provides detailed descriptions of twelve software
+units, explicit API contracts, meaningful validation rules, and several
+complementary UML diagrams.
+
+The strongest aspects of the document are the Brightspace integration,
+secure source ingestion, AI-output validation, review-and-approval workflow,
+and Firestore data organization. The design demonstrates good awareness of
+security, external-service failures, concurrency, and data integrity.
+
+The principal document weaknesses are inconsistencies between the
+architectural and detailed-design sections, incomplete treatment of several
+important software units, contradictory persistence and auditing guarantees,
+and insufficiently precise specifications for some algorithms and state
+transitions.
+
+The design is particularly strong in its treatment of imported assignment
+review. However, the security and correctness guarantees claimed for
+Brightspace auditing, duplicate detection, and database access require
+clarification.
+
+The document demonstrates strong detailed-design skills, particularly in
+secure Brightspace integration, AI extraction, review-state management, API
+design, and Firestore persistence.
+
+The strongest sections are:
+   BrightspaceConnector
+   SourceReader
+   LlmExtractor
+   ReviewService
+   Assignment Data Model
+   Detailed Sequence and State Diagrams
+   Database Security
+
+The highest-Priority Improvements could be:
+   Resolve the fail-closed audit-logging contradiction.
+   Reconcile the 5 MB versus 10 MB PDF limits.
+   Establish one authoritative PDF-storage policy.
+   Clarify direct Gemini versus OpenRouter integration.
+   Complete repository CSU descriptions.
+   Define complete review-state transitions and invariants.
+   Strengthen duplicate detection and source-change handling.
+   Specify concurrency and recovery for imports and syncs.
+   Expand interface schemas and error contracts.
+   Correct diagram duplication and figure numbering.
+
+The most important concern is the inconsistency between the stated security
+and reliability guarantees and some of the detailed behaviors.  In
+particular, Brightspace auditing must follow one clearly defined policy,
+because the design claims that every API call is recorded.
+
+The review-and-approval design is particularly strong and demonstrates
+thoughtful handling of externally sourced information.  The unified
+Assignment model is also reasonable, provided that its state invariants and
+update rules are specified precisely.
+
+Overall, this is a strong senior capstone detailed SDD.  Resolving the
+identified contradictions and adding greater precision to interface contracts,
+persistence behavior, and exceptional workflows would make the design
+substantially more implementation-ready.
+
+Nice work, and again, apologies for the SNAFU during presentations!
