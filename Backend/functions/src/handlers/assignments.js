@@ -135,6 +135,10 @@ async function patchAssignmentHandler(req, res) {
     await updateAssignment(uid, assignmentId, updates);
     return res.status(200).json({message: "Assignment updated successfully"});
   } catch (error) {
+    // Firestore's NOT_FOUND (gRPC code 5): no such assignment for this user.
+    if (error.code === 5) {
+      return res.status(404).json({error: "Assignment not found"});
+    }
     console.error("❌ Error updating assignment:", error);
     return res.status(500).json({error: "Failed to update assignment"});
   }

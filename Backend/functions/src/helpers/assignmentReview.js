@@ -290,7 +290,13 @@ async function getPendingReview(uid, courseId) {
   return snapshot.docs
       .map((doc) => serializeAssignment(doc.id, doc.data()))
       .filter((a) => !courseId || a.courseId === courseId)
-      .sort((a, b) => String(a.dueAt ?? "~").localeCompare(String(b.dueAt ?? "~")));
+      .sort((a, b) => {
+        // ISO strings sort by date; "~" sorts after digits, so undated items
+        // come last. (localeCompare would put "~" first.)
+        const x = String(a.dueAt ?? "~");
+        const y = String(b.dueAt ?? "~");
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
 }
 
 /**
